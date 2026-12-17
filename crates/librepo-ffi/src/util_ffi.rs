@@ -16,6 +16,7 @@ use librepo_core::rcodes::LrRc;
 
 use crate::error::{guard_bool, chunk_insert, cstr, cstr_opt, guard, static_cstr, strdup_rust};
 use crate::glib_ffi::{self, GError, GStringChunk, GSList};
+use crate::rcodes_ffi;
 use crate::targets::{LrDownloadTargetChecksum, LrMetalinkHash};
 
 // ---------------------------------------------------------------------------
@@ -190,8 +191,18 @@ pub unsafe extern "C" fn lr_strv_dup(array: *mut *mut c_char) -> *mut *mut c_cha
     if array.is_null() {
         return std::ptr::null_mut();
     }
-    let items = unsafe { crate::error::strv_to_vec(array as *const *const c_char) };
-    unsafe { crate::error::vec_to_strv(&items) }
+    unsafe {
+        let mut n = 0;
+        while !(*array.add(n)).is_null() {
+            n += 1;
+        }
+        let out = crate::glib_ffi::g_malloc0((n + 1) * std::mem::size_of::<*mut c_char>())
+            as *mut *mut c_char;
+        for i in 0..n {
+            *out.add(i) = crate::glib_ffi::g_strdup(*array.add(i));
+        }
+        out
+    }
 }
 
 #[no_mangle]
@@ -245,19 +256,15 @@ pub unsafe extern "C" fn lr_get_recursive_files(
     extension: *mut c_char,
     err: *mut *mut GError,
 ) -> *mut GSList {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::DOWNLOADER) };
+    let domain = rcodes_ffi::lr_downloader_error_quark();
     guard(err, domain, || {
         let files = librepo_core::util::get_recursive_files(
             &cstr(path),
             &cstr(extension),
         );
-        let mut list: *mut GSList = std::ptr::null_mut();
-        unsafe {
-            for f in files {
-                list = crate::error::slist_push_str(list, &f);
-            }
-        }
-        Ok(list)
+        Ok(glib_ffi::gslist_from_iter(files.iter().map(|f| unsafe {
+            glib_ffi::strdup_rust(f).cast()
+        })))
     })
     .into_raw_slist()
 }
@@ -294,7 +301,7 @@ pub unsafe extern "C" fn lr_checksum_fd(
     fd: c_int,
     err: *mut *mut GError,
 ) -> *mut c_char {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard(err, domain, || {
         let ctype = ChecksumType::from_code(type_ as u32)
             .ok_or_else(|| LrError::new(LrRc::BadFuncArg, "Unknown checksum type"))?;
@@ -327,7 +334,7 @@ pub unsafe extern "C" fn lr_checksum_fd_compare(
     calculated: *mut *mut c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard_bool(err, domain, || {
         let ctype = ChecksumType::from_code(type_ as u32)
             .ok_or_else(|| LrError::new(LrRc::BadFuncArg, "Unknown checksum type"))?;
@@ -369,7 +376,7 @@ pub unsafe extern "C" fn lr_checksum_fd_compare_digest(
     calculated: *mut *mut c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard_bool(err, domain, || {
         let ctype = ChecksumType::from_code(type_ as u32)
             .ok_or_else(|| LrError::new(LrRc::BadFuncArg, "Unknown checksum type"))?;
@@ -417,7 +424,7 @@ pub unsafe extern "C" fn lr_checksum_ctx_new(
     type_: c_int,
     err: *mut *mut GError,
 ) -> *mut ChecksumCtx {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard(err, domain, || {
         let ctype = ChecksumType::from_code(type_ as u32)
             .ok_or_else(|| LrError::new(LrRc::BadFuncArg, "Unknown checksum type"))?;
@@ -449,7 +456,7 @@ pub unsafe extern "C" fn lr_checksum_ctx_update_fd(
     len: i64,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard_bool(err, domain, || {
         if ctx.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No checksum ctx"));
@@ -467,7 +474,7 @@ pub unsafe extern "C" fn lr_checksum_ctx_final(
     ctx: *mut ChecksumCtx,
     err: *mut *mut GError,
 ) -> *mut c_char {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::CHECKSUM) };
+    let domain = rcodes_ffi::lr_checksum_error_quark();
     guard(err, domain, || {
         if ctx.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No checksum ctx"));

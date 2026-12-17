@@ -15,7 +15,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 
-use crate::glib_ffi::{GError, GSList, GStringChunk};
+use crate::glib_ffi::{self, GError, GSList, GStringChunk};
 
 // ---------------------------------------------------------------------------
 // Callbacks (types.h)
@@ -183,15 +183,15 @@ impl LrResultState {
                     metalink: std::ptr::null_mut(),
                     use_zchunk: 0,
                 });
-                let mut paths: *mut GSList = std::ptr::null_mut();
+                let mut paths = glib_ffi::GsListBuilder::default();
                 for p in &repo.paths {
                     let cp = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoPath>())
                         as *mut LrYumRepoPath;
                     (*cp).type_ = crate::error::chunk_insert(chunk, &p.type_);
                     (*cp).path = crate::error::chunk_insert(chunk, &p.path);
-                    paths = crate::glib_ffi::g_slist_append(paths, cp as *mut std::ffi::c_void);
+                    paths.push(cp.cast());
                 }
-                view.paths = paths;
+                view.paths = paths.finish();
                 view.repomd = crate::error::chunk_insert_opt(chunk, repo.repomd.as_deref());
                 view.url = crate::error::chunk_insert_opt(chunk, repo.url.as_deref());
                 view.destdir = crate::error::chunk_insert_opt(chunk, repo.destdir.as_deref());
@@ -220,33 +220,29 @@ impl LrResultState {
                 view.repoid_type =
                     crate::error::chunk_insert_opt(rm_chunk, repomd.repoid_type.as_deref());
 
-                let mut tags: *mut GSList = std::ptr::null_mut();
-                for t in &repomd.repo_tags {
-                    tags = crate::glib_ffi::g_slist_append(
-                        tags,
-                        crate::error::chunk_insert(rm_chunk, t) as *mut std::ffi::c_void,
-                    );
-                }
-                view.repo_tags = tags;
-                let mut tags: *mut GSList = std::ptr::null_mut();
-                for t in &repomd.content_tags {
-                    tags = crate::glib_ffi::g_slist_append(
-                        tags,
-                        crate::error::chunk_insert(rm_chunk, t) as *mut std::ffi::c_void,
-                    );
-                }
-                view.content_tags = tags;
-                let mut distro: *mut GSList = std::ptr::null_mut();
+                view.repo_tags = glib_ffi::gslist_from_iter(
+                    repomd
+                        .repo_tags
+                        .iter()
+                        .map(|t| crate::error::chunk_insert(rm_chunk, t).cast()),
+                );
+                view.content_tags = glib_ffi::gslist_from_iter(
+                    repomd
+                        .content_tags
+                        .iter()
+                        .map(|t| crate::error::chunk_insert(rm_chunk, t).cast()),
+                );
+                let mut distro = glib_ffi::GsListBuilder::default();
                 for d in &repomd.distro_tags {
                     let cd = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumDistroTag>())
                         as *mut LrYumDistroTag;
                     (*cd).cpeid = crate::error::chunk_insert_opt(rm_chunk, d.cpeid.as_deref());
                     (*cd).tag = crate::error::chunk_insert(rm_chunk, &d.tag);
-                    distro = crate::glib_ffi::g_slist_append(distro, cd as *mut std::ffi::c_void);
+                    distro.push(cd.cast());
                 }
-                view.distro_tags = distro;
+                view.distro_tags = distro.finish();
 
-                let mut records: *mut GSList = std::ptr::null_mut();
+                let mut records = glib_ffi::GsListBuilder::default();
                 for r in &repomd.records {
                     let rec_chunk = crate::glib_ffi::g_string_chunk_new(0);
                     let cr = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoMdRecord>())
@@ -273,9 +269,9 @@ impl LrResultState {
                     (*cr).size_header = r.size_header;
                     (*cr).db_version = r.db_version;
                     (*cr).chunk = rec_chunk;
-                    records = crate::glib_ffi::g_slist_append(records, cr as *mut std::ffi::c_void);
+                    records.push(cr.cast());
                 }
-                view.records = records;
+                view.records = records.finish();
                 self.c_repomd = Some(view);
             }
         }

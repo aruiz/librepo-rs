@@ -13,11 +13,12 @@ use std::rc::Rc;
 
 use librepo_core::rcodes::LrError;
 use librepo_core::handle::{CbReturn, Handle, OptValue};
-use librepo_core::rcodes::{self, LrRc};
+use librepo_core::rcodes::LrRc;
 use librepo_core::yum;
 
 use crate::error::{guard_bool, cstr, cstr_opt, strv_to_vec, vec_to_strv};
 use crate::glib_ffi::{self, GError, GSList};
+use crate::rcodes_ffi;
 use crate::targets::{LrHandle, LrProgressCb, LrYumRepo, LrYumRepoMd, LrYumRepoPath};
 
 /// Rust state behind the opaque `LrHandle.state` pointer.
@@ -39,7 +40,7 @@ pub unsafe fn core_handle_rc_of(h: *mut LrHandle) -> Option<Rc<RefCell<Handle>>>
 }
 
 fn handle_domain() -> glib_ffi::GQuark {
-    unsafe { glib_ffi::quark(rcodes::quarks::HANDLE) }
+    rcodes_ffi::lr_handle_error_quark()
 }
 
 // ---------------------------------------------------------------------------
@@ -458,17 +459,16 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_strv(
         return 0;
     }
     let h = state.borrow();
-    let v: Option<Vec<String>> = match option {
-        1 => h.urls.clone(),        // LRI_URLS (malloced copy)
-        11 => h.yumdlist.clone(),   // LRI_YUMDLIST
-        12 => h.yumblist.clone(),   // LRI_YUMBLIST
-        29 => h.httpheader.clone(), // LRI_HTTPHEADER
+    let v: Option<&Vec<String>> = match option {
+        1 => h.urls.as_ref(),        // LRI_URLS (malloced copy)
+        11 => h.yumdlist.as_ref(),   // LRI_YUMDLIST
+        12 => h.yumblist.as_ref(),   // LRI_YUMBLIST
+        29 => h.httpheader.as_ref(), // LRI_HTTPHEADER
         _ => getinfo_fail!(err),
     };
     *out = match v {
-        Some(v) if !v.is_empty() => unsafe { vec_to_strv(&v) },
-        Some(_) => std::ptr::null_mut(),
-        None => std::ptr::null_mut(),
+        Some(v) if !v.is_empty() => unsafe { vec_to_strv(v) },
+        _ => std::ptr::null_mut(),
     };
     1
 }
@@ -492,19 +492,18 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_mirrors(
         return 0;
     }
     let h = state.borrow();
-    let mut urls: Vec<String> = Vec::new();
-    for m in &h.mirrorlist_mirrors {
-        urls.push(m.url.clone());
-    }
-    for m in &h.metalink_mirrors {
-        urls.push(m.url.clone());
-    }
+    let n = h.mirrorlist_mirrors.len() + h.metalink_mirrors.len();
     std::ptr::write_unaligned(
         out,
-        if urls.is_empty() {
+        if n == 0 {
             std::ptr::null_mut()
         } else {
-            unsafe { vec_to_strv(&urls) }
+            let urls = h
+                .mirrorlist_mirrors
+                .iter()
+                .chain(h.metalink_mirrors.iter())
+                .map(|m| m.url.as_str());
+            unsafe { crate::error::strv_from_iter(n, urls) }
         },
     );
     1
@@ -569,7 +568,7 @@ fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targ
         view.filename = glib_ffi::g_strdup(
             std::ffi::CString::new(ml.filename.clone()).unwrap_or_default().as_ptr(),
         );
-        let mut hashes: *mut GSList = std::ptr::null_mut();
+        let mut hashes = glib_ffi::GsListBuilder::default();
         for h in &ml.hashes {
             let ch = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkHash>())
                 as *mut crate::targets::LrMetalinkHash;
@@ -579,10 +578,10 @@ fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targ
             (*ch).value = glib_ffi::g_strdup(
                 std::ffi::CString::new(h.value.clone()).unwrap_or_default().as_ptr(),
             );
-            hashes = glib_ffi::g_slist_append(hashes, ch as *mut c_void);
+            hashes.push(ch.cast());
         }
-        view.hashes = hashes;
-        let mut urls: *mut GSList = std::ptr::null_mut();
+        view.hashes = hashes.finish();
+        let mut urls = glib_ffi::GsListBuilder::default();
         for u in &ml.urls {
             let cu = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkUrl>())
                 as *mut crate::targets::LrMetalinkUrl;
@@ -599,16 +598,16 @@ fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targ
             (*cu).url = glib_ffi::g_strdup(
                 std::ffi::CString::new(u.url.clone()).unwrap_or_default().as_ptr(),
             );
-            urls = glib_ffi::g_slist_append(urls, cu as *mut c_void);
+            urls.push(cu.cast());
         }
-        view.urls = urls;
-        let mut alternates: *mut GSList = std::ptr::null_mut();
+        view.urls = urls.finish();
+        let mut alternates = glib_ffi::GsListBuilder::default();
         for a in &ml.alternates {
             let ca = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkAlternate>())
                 as *mut crate::targets::LrMetalinkAlternate;
             (*ca).timestamp = a.timestamp;
             (*ca).size = a.size;
-            let mut ahashes: *mut GSList = std::ptr::null_mut();
+            let mut ahashes = glib_ffi::GsListBuilder::default();
             for h in &a.hashes {
                 let ch = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkHash>())
                     as *mut crate::targets::LrMetalinkHash;
@@ -618,12 +617,12 @@ fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targ
                 (*ch).value = glib_ffi::g_strdup(
                     std::ffi::CString::new(h.value.clone()).unwrap_or_default().as_ptr(),
                 );
-                ahashes = glib_ffi::g_slist_append(ahashes, ch as *mut c_void);
+                ahashes.push(ch.cast());
             }
-            (*ca).hashes = ahashes;
-            alternates = glib_ffi::g_slist_append(alternates, ca as *mut c_void);
+            (*ca).hashes = ahashes.finish();
+            alternates.push(ca.cast());
         }
-        view.alternates = alternates;
+        view.alternates = alternates.finish();
         view
     }
 }
@@ -680,7 +679,7 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_ptr(
             // as a fresh list each call; leaked intentionally, matching the
             // "do not free" contract loosely)
             let vars = h.urlvars.clone().unwrap_or_default();
-            let mut list: *mut GSList = std::ptr::null_mut();
+            let mut list = glib_ffi::GsListBuilder::default();
             unsafe {
                 for v in vars {
                     let lv = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrVar>())
@@ -691,15 +690,15 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_ptr(
                     (*lv).val = glib_ffi::g_strdup(
                         std::ffi::CString::new(v.val).unwrap_or_default().as_ptr(),
                     );
-                    list = glib_ffi::g_slist_append(list, lv as *mut c_void);
+                    list.push(lv.cast());
                 }
             }
-            std::ptr::write_unaligned(out, list as *mut c_void);
+            std::ptr::write_unaligned(out, list.finish().cast());
         }
         39 => {
             // LRI_YUMSLIST: same treatment
             let vars = h.yumslist.clone().unwrap_or_default();
-            let mut list: *mut GSList = std::ptr::null_mut();
+            let mut list = glib_ffi::GsListBuilder::default();
             unsafe {
                 for v in vars {
                     let lv = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrVar>())
@@ -710,10 +709,10 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_ptr(
                     (*lv).val = glib_ffi::g_strdup(
                         std::ffi::CString::new(v.val).unwrap_or_default().as_ptr(),
                     );
-                    list = glib_ffi::g_slist_append(list, lv as *mut c_void);
+                    list.push(lv.cast());
                 }
             }
-            std::ptr::write_unaligned(out, list as *mut c_void);
+            std::ptr::write_unaligned(out, list.finish().cast());
         }
         _ => getinfo_fail!(err),
     }
@@ -735,7 +734,7 @@ pub unsafe extern "C" fn lr_handle_perform(
         let mirrors = state.map(|s| s.borrow().internal_mirrorlist.len()).unwrap_or(usize::MAX);
         eprintln!("TRACE perform: handle={:p} mirrors={}", handle, mirrors);
     }
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
+    let domain = rcodes_ffi::lr_yum_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -762,7 +761,7 @@ pub unsafe extern "C" fn lr_handle_network_wait(
     seconds: u32,
     _cancellable: *mut crate::glib_ffi::GCancellable,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::HANDLE) };
+    let domain = rcodes_ffi::lr_handle_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -805,7 +804,7 @@ pub unsafe extern "C" fn lr_handle_prepare_internal_mirrorlist(
     usefastestmirror: glib_ffi::gboolean,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::HANDLE) };
+    let domain = rcodes_ffi::lr_handle_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -852,7 +851,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_repo(
     out: *mut *mut LrYumRepo,
 ) -> glib_ffi::gboolean {
     let _ = option; // LRR_YUM_REPO / LRR_RPMMD_REPO
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::RESULT) };
+    let domain = rcodes_ffi::lr_result_error_quark();
     guard_bool(err, domain, || {
         if result.is_null() || out.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
@@ -877,7 +876,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_repomd(
     out: *mut *mut LrYumRepoMd,
 ) -> glib_ffi::gboolean {
     let _ = option; // LRR_YUM_REPOMD / LRR_RPMMD_REPOMD
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::RESULT) };
+    let domain = rcodes_ffi::lr_result_error_quark();
     guard_bool(err, domain, || {
         if result.is_null() || out.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
@@ -902,7 +901,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_timestamp(
     out: *mut i64,
 ) -> glib_ffi::gboolean {
     let _ = option; // LRR_YUM_TIMESTAMP
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::RESULT) };
+    let domain = rcodes_ffi::lr_result_error_quark();
     guard_bool(err, domain, || {
         if result.is_null() || out.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
@@ -998,7 +997,7 @@ pub unsafe extern "C" fn lr_prepare_repodata_dir(
     handle: *mut LrHandle,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
+    let domain = rcodes_ffi::lr_yum_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -1014,7 +1013,7 @@ pub unsafe extern "C" fn lr_store_mirrorlist_files(
     repo: *mut LrYumRepo,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
+    let domain = rcodes_ffi::lr_yum_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -1045,7 +1044,7 @@ pub unsafe extern "C" fn lr_copy_metalink_content(
     repo: *mut LrYumRepo,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
+    let domain = rcodes_ffi::lr_yum_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }
             .cloned()

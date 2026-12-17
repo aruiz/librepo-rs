@@ -7,15 +7,12 @@
 
 //! `lr_strerror` + quark functions (rcodes.h).
 
-use std::ffi::c_char;
+use std::ffi::{c_char, CString};
+use std::sync::OnceLock;
 
 use librepo_core::rcodes;
 
 use crate::glib_ffi::{self, GQuark};
-
-fn q(name: &str) -> GQuark {
-    unsafe { glib_ffi::quark(name) }
-}
 
 #[no_mangle]
 pub extern "C" fn lr_strerror(rc: i32) -> *const c_char {
@@ -28,7 +25,12 @@ macro_rules! quark_fn {
     ($fname:ident, $name:expr) => {
         #[no_mangle]
         pub extern "C" fn $fname() -> GQuark {
-            q($name)
+            static QUARK: OnceLock<GQuark> = OnceLock::new();
+            *QUARK.get_or_init(|| {
+                let name = CString::new($name).expect("error domain contains a NUL");
+                // GLib keeps its own copy; it does not borrow from the loaded DSO.
+                unsafe { glib_ffi::g_quark_from_string(name.as_ptr()) }
+            })
         }
     };
 }
@@ -47,3 +49,16 @@ quark_fn!(lr_repoutil_yum_error_quark, rcodes::quarks::REPOUTIL_YUM);
 quark_fn!(lr_result_error_quark, rcodes::quarks::RESULT);
 quark_fn!(lr_xml_parser_error_quark, rcodes::quarks::XML_PARSER);
 quark_fn!(lr_yum_error_quark, rcodes::quarks::YUM);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_quarks_match_glib_domains() {
+        let expected = unsafe { glib_ffi::g_quark_from_string(c"lr_handle_error".as_ptr()) };
+        assert_eq!(lr_handle_error_quark(), expected);
+        assert_eq!(lr_handle_error_quark(), expected);
+        assert_ne!(lr_checksum_error_quark(), expected);
+    }
+}

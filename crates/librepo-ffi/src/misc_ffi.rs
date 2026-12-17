@@ -15,6 +15,7 @@ use librepo_core::rcodes::LrRc;
 
 use crate::error::{guard_bool, cstr, cstr_opt, guard, strdup_rust};
 use crate::glib_ffi::{self, GError, GSList};
+use crate::rcodes_ffi;
 use crate::targets::{
     LrFastestMirror, LrGpgKey, LrGpgSubkey, LrHandle, LrYumRepoConfState, LrYumRepoConfsState,
 };
@@ -30,7 +31,7 @@ pub unsafe extern "C" fn lr_gpg_check_signature_fd(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard_bool(err, domain, || {
         let sig = unsafe { std::fs::File::from_raw_fd(libc::dup(signature_fd)) };
         let data = unsafe { std::fs::File::from_raw_fd(libc::dup(data_fd)) };
@@ -45,7 +46,7 @@ pub unsafe extern "C" fn lr_gpg_check_signature(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard_bool(err, domain, || {
         librepo_core::gpg::check_signature(
             &cstr(signature_fn),
@@ -62,7 +63,7 @@ pub unsafe extern "C" fn lr_gpg_import_key_from_memory(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard_bool(err, domain, || {
         let data = unsafe { std::slice::from_raw_parts(key as *const u8, key_len) };
         librepo_core::gpg::import_key_from_memory(data, cstr_opt(home_dir).as_deref())
@@ -75,7 +76,7 @@ pub unsafe extern "C" fn lr_gpg_import_key_from_fd(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard_bool(err, domain, || {
         let file = unsafe { std::fs::File::from_raw_fd(libc::dup(key_fd)) };
         librepo_core::gpg::import_key_from_fd(file, cstr_opt(home_dir).as_deref())
@@ -88,7 +89,7 @@ pub unsafe extern "C" fn lr_gpg_import_key(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard_bool(err, domain, || {
         librepo_core::gpg::import_key(&cstr(key_fn), cstr_opt(home_dir).as_deref())
     })
@@ -100,7 +101,7 @@ pub unsafe extern "C" fn lr_gpg_list_keys(
     home_dir: *const c_char,
     err: *mut *mut GError,
 ) -> *mut LrGpgKey {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::GPG) };
+    let domain = rcodes_ffi::lr_gpg_error_quark();
     guard(err, domain, || {
         let keys = librepo_core::gpg::list_keys(export_keys != 0, cstr_opt(home_dir).as_deref())?;
         if keys.is_empty() {
@@ -321,7 +322,7 @@ pub unsafe extern "C" fn lr_fastestmirror(
     list: *mut *mut GSList,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::FASTESTMIRROR) };
+    let domain = rcodes_ffi::lr_fastestmirror_error_quark();
     guard_bool(err, domain, || {
         let inlist: Vec<String> = unsafe {
             let mut v = Vec::new();
@@ -348,7 +349,7 @@ pub unsafe extern "C" fn lr_fastestmirror(
         }
         // Build output list; its url pointers refer to duplicates of the
         // sorted Rust strings, since only the list shell was freed above.
-        let mut out: *mut GSList = std::ptr::null_mut();
+        let mut out = glib_ffi::GsListBuilder::default();
         let mut keep: Vec<*mut c_char> = Vec::new();
         for e in sorted {
             let fm = glib_ffi::g_malloc0(std::mem::size_of::<LrFastestMirror>())
@@ -359,10 +360,10 @@ pub unsafe extern "C" fn lr_fastestmirror(
             (*fm).plain_connect_time = e.plain_connect_time;
             (*fm).cached = e.cached as i32;
             keep.push(dup);
-            out = glib_ffi::g_slist_append(out, fm as *mut c_void);
+            out.push(fm.cast());
         }
         std::mem::forget(keep);
-        *list = out;
+        *list = out.finish();
         Ok(())
     })
 }
@@ -374,7 +375,7 @@ pub unsafe extern "C" fn lr_fastestmirror_detailed(
     outlist: *mut *mut GSList,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::FASTESTMIRROR) };
+    let domain = rcodes_ffi::lr_fastestmirror_error_quark();
     guard_bool(err, domain, || {
         let urls: Vec<String> = unsafe {
             let mut v = Vec::new();
@@ -395,7 +396,7 @@ pub unsafe extern "C" fn lr_fastestmirror_detailed(
             cb.as_mut().map(|f| &mut **f),
         )?;
         drop(borrow);
-        let mut out: *mut GSList = std::ptr::null_mut();
+        let mut out = glib_ffi::GsListBuilder::default();
         for e in sorted {
             let fm = glib_ffi::g_malloc0(std::mem::size_of::<LrFastestMirror>())
                 as *mut LrFastestMirror;
@@ -403,9 +404,9 @@ pub unsafe extern "C" fn lr_fastestmirror_detailed(
             (*fm).curl = std::ptr::null_mut();
             (*fm).plain_connect_time = e.plain_connect_time;
             (*fm).cached = e.cached as i32;
-            out = glib_ffi::g_slist_append(out, fm as *mut c_void);
+            out.push(fm.cast());
         }
-        *outlist = out;
+        *outlist = out.finish();
         Ok(())
     })
 }
@@ -460,7 +461,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_str(
     option: c_int,
     out: *mut *mut c_char,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -491,7 +492,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_strv(
     option: c_int,
     out: *mut *mut *mut c_char,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -523,7 +524,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_bool(
     option: c_int,
     out: *mut glib_ffi::gboolean,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -550,7 +551,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_int(
     out: *mut i64,
 ) -> glib_ffi::gboolean {
     // NOTE: writes only 4 bytes (gint/LrIpResolveType) via write_unaligned.
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -584,7 +585,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_int64(
     option: c_int,
     out: *mut i64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -609,7 +610,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_getinfo_uint64(
     option: c_int,
     out: *mut u64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -634,7 +635,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_str(
     option: c_int,
     value: *const c_char,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -656,7 +657,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_strv(
     option: c_int,
     value: *const *const c_char,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -683,7 +684,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_bool(
     option: c_int,
     value: glib_ffi::gboolean,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -704,7 +705,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_int(
     option: c_int,
     value: i64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -725,7 +726,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_int64(
     option: c_int,
     value: i64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -746,7 +747,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_uint64(
     option: c_int,
     value: u64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -767,7 +768,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_ipresolve(
     option: c_int,
     value: i64,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -821,16 +822,16 @@ pub unsafe extern "C" fn lr_yum_repoconfs_get_list(
             glib_ffi::g_slist_free(state.list);
         }
         // Snapshot of stable pointers into the Vec<Box<RepoConf>>
-        let mut list: *mut GSList = std::ptr::null_mut();
+        let mut list = glib_ffi::GsListBuilder::default();
         for conf in state.confs.list() {
             let cs = Box::new(LrYumRepoConfState {
                 conf: &**conf as *const librepo_core::repoconf::RepoConf,
             });
             let raw = Box::into_raw(cs);
-            list = glib_ffi::g_slist_append(list, raw as *mut c_void);
+            list.push(raw.cast());
         }
-        state.list = list;
-        list
+        state.list = list.finish();
+        state.list
     }
 }
 
@@ -841,7 +842,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_add_empty_conf(
     ids: *const *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             confs
@@ -861,7 +862,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_parse(
     filename: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             confs
@@ -879,7 +880,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_load_dir(
     path: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             confs
@@ -896,7 +897,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_save(
     confs: *mut LrYumRepoConfsState,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             confs
@@ -913,7 +914,7 @@ pub unsafe extern "C" fn lr_yum_repoconf_save(
     repoconf: *mut LrYumRepoConfState,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOCONF) };
+    let domain = rcodes_ffi::lr_repoconf_error_quark();
     guard_bool(err, domain, || {
         let state = unsafe {
             repoconf
@@ -934,7 +935,7 @@ pub unsafe extern "C" fn lr_repoutil_yum_check_repo(
     path: *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOUTIL_YUM) };
+    let domain = rcodes_ffi::lr_repoutil_yum_error_quark();
     guard_bool(err, domain, || {
         check_repo(&cstr(path))
     })
@@ -1000,7 +1001,7 @@ pub unsafe extern "C" fn lr_repoutil_yum_parse_repomd(
         std::fs::File::open(p)
     })
     .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open {}: {}", path_s, e)));
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOUTIL_YUM) };
+    let domain = rcodes_ffi::lr_repoutil_yum_error_quark();
     guard_bool(err, domain, || {
         let file = file?;
         let fd = file.as_raw_fd_for_ffi();

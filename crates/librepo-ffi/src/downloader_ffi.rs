@@ -15,10 +15,11 @@ use std::rc::Rc;
 use librepo_core::checksum::ChecksumType;
 use librepo_core::rcodes::LrError;
 use librepo_core::downloader::{CbReturn, Target as CoreTarget, TargetSpec, TransferStatus};
-use librepo_core::rcodes::{self, LrRc};
+use librepo_core::rcodes::LrRc;
 
 use crate::error::{chunk_insert, chunk_insert_opt, cstr, cstr_opt, guard, guard_bool};
 use crate::glib_ffi::{self, GError, GSList};
+use crate::rcodes_ffi;
 use crate::handle_ffi::{core_handle_rc_of, handle_state};
 use crate::targets::{
     LrDownloadTarget, LrDownloadTargetChecksum, LrEndCb, LrHandle, LrMetadataTarget,
@@ -26,11 +27,11 @@ use crate::targets::{
 };
 
 fn downloader_domain() -> glib_ffi::GQuark {
-    unsafe { glib_ffi::quark(rcodes::quarks::DOWNLOADER) }
+    rcodes_ffi::lr_downloader_error_quark()
 }
 
 fn package_domain() -> glib_ffi::GQuark {
-    unsafe { glib_ffi::quark(rcodes::quarks::PACKAGE_DOWNLOADER) }
+    rcodes_ffi::lr_package_downloader_error_quark()
 }
 
 // ---------------------------------------------------------------------------
@@ -145,19 +146,11 @@ pub unsafe extern "C" fn lr_downloadtarget_free(target: *mut LrDownloadTarget) {
 // Building core targets from C targets
 // ---------------------------------------------------------------------------
 
-struct CbBox {
-    #[allow(dead_code)]
-    progresscb: LrProgressCb,
-    endcb: LrEndCb,
-    #[allow(dead_code)]
-    mirrorfailurecb: LrMirrorFailureCb,
-    #[allow(dead_code)]
-    cbdata: *mut c_void,
-}
-
-fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTarget<'a> {
+unsafe fn build_core_target(
+    t: &LrDownloadTarget,
+    use_target_progress_and_mirror: bool,
+) -> CoreTarget<'static> {
     unsafe {
-        let t = &*ct;
         let mut checksums = Vec::new();
         let mut cur = t.checksums;
         while !cur.is_null() {
@@ -171,32 +164,31 @@ fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTar
             cur = (*cur).next;
         }
 
-        let progress_cb_fn = cbbox.progresscb;
         let cbdata = t.cbdata;
+        let progress_cb_fn = t.progresscb.filter(|_| use_target_progress_and_mirror);
         let progresscb = progress_cb_fn.map(|f| {
             Box::new(move |total: f64, now: f64| -> CbReturn {
                 CbReturn::from_int(f(cbdata, total, now))
-            }) as Box<dyn FnMut(f64, f64) -> CbReturn + 'a>
+            }) as Box<dyn FnMut(f64, f64) -> CbReturn>
         });
 
-        let end_cb_fn = cbbox.endcb;
-        let cbdata2 = t.cbdata;
-        let endcb = end_cb_fn.map(|f| {
-            Box::new(move |status: TransferStatus, msg: Option<&str>| -> CbReturn {
-                let c_msg = msg.map(|m| crate::error::static_cstr(m) as *const c_char);
-                let rc = f(cbdata2, status as c_int, c_msg.unwrap_or(std::ptr::null()));
-                CbReturn::from_int(rc)
-            }) as Box<dyn FnMut(TransferStatus, Option<&str>) -> CbReturn + 'a>
+        let endcb = t.endcb.map(|f| {
+            Box::new(
+                move |status: TransferStatus, msg: Option<&str>| -> CbReturn {
+                    let c_msg = msg.map(|m| crate::error::static_cstr(m) as *const c_char);
+                    let rc = f(cbdata, status as c_int, c_msg.unwrap_or(std::ptr::null()));
+                    CbReturn::from_int(rc)
+                },
+            ) as Box<dyn FnMut(TransferStatus, Option<&str>) -> CbReturn>
         });
 
-        let mf_cb_fn = cbbox.mirrorfailurecb;
-        let cbdata3 = t.cbdata;
+        let mf_cb_fn = t.mirrorfailurecb.filter(|_| use_target_progress_and_mirror);
         let mirrorfailurecb = mf_cb_fn.map(|f| {
             Box::new(move |msg: &str, url: &str| -> CbReturn {
                 let c_msg = crate::error::static_cstr(msg) as *const c_char;
                 let c_url = crate::error::static_cstr(url) as *const c_char;
-                CbReturn::from_int(f(cbdata3, c_msg, c_url))
-            }) as Box<dyn FnMut(&str, &str) -> CbReturn + 'a>
+                CbReturn::from_int(f(cbdata, c_msg, c_url))
+            }) as Box<dyn FnMut(&str, &str) -> CbReturn>
         });
 
         let handle = if t.handle.is_null() {
@@ -225,6 +217,54 @@ fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTar
             userdata: t.userdata,
         };
         CoreTarget::new(spec, handle)
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn core_callbacks_copy_target_data_and_keep_end_in_single_cb_mode() {
+        unsafe extern "C" fn progress(data: *mut c_void, total: f64, now: f64) -> c_int {
+            unsafe { *data.cast::<f64>() = total - now };
+            CbReturn::Abort as c_int
+        }
+
+        unsafe extern "C" fn end(data: *mut c_void, status: c_int, msg: *const c_char) -> c_int {
+            if msg.is_null() && status == TransferStatus::Successful as c_int {
+                unsafe { *data.cast::<f64>() = 0.0 };
+            }
+            CbReturn::Ok as c_int
+        }
+
+        unsafe extern "C" fn mirror_failure(
+            _: *mut c_void,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> c_int {
+            CbReturn::Error as c_int
+        }
+
+        let mut remaining = -1.0_f64;
+        let (mut generic, mut single) = unsafe {
+            // All fields of the C target allow zero or null.
+            let mut target: LrDownloadTarget = std::mem::zeroed();
+            target.cbdata = (&mut remaining as *mut f64).cast();
+            target.progresscb = Some(progress);
+            target.endcb = Some(end);
+            target.mirrorfailurecb = Some(mirror_failure);
+            (build_core_target(&target, true), build_core_target(&target, false))
+        };
+
+        assert_eq!(generic.spec.progresscb.as_mut().unwrap()(10.0, 4.0), CbReturn::Abort);
+        assert_eq!(remaining, 6.0);
+        assert!(generic.spec.endcb.is_some());
+        assert_eq!(generic.spec.mirrorfailurecb.as_mut().unwrap()("error", "url"), CbReturn::Error);
+        assert!(single.spec.progresscb.is_none());
+        assert!(single.spec.mirrorfailurecb.is_none());
+        assert_eq!(single.spec.endcb.as_mut().unwrap()(TransferStatus::Successful, None), CbReturn::Ok);
+        assert_eq!(remaining, 0.0);
     }
 }
 
@@ -269,29 +309,14 @@ unsafe fn download_impl(
         return 1;
     }
 
-    let cbboxes: Vec<Box<CbBox>> = unsafe {
-        ctargets
-            .iter()
-            .map(|ct| {
-                let t = &**ct;
-                Box::new(CbBox {
-                    progresscb: t.progresscb,
-                    endcb: t.endcb,
-                    mirrorfailurecb: t.mirrorfailurecb,
-                    cbdata: t.cbdata,
-                })
-            })
-            .collect()
-    };
-
     let mut core_targets: Vec<CoreTarget> = Vec::with_capacity(ctargets.len());
-    for (ct, cbbox) in ctargets.iter().zip(cbboxes.iter()) {
+    for &ct in &ctargets {
         unsafe {
-            lr_downloadtarget_reset(*ct);
-            (**ct).rcode = LrRc::Unfinished.code();
-            (**ct).err = chunk_insert((**ct).chunk, "Not finished");
+            lr_downloadtarget_reset(ct);
+            (*ct).rcode = LrRc::Unfinished.code();
+            (*ct).err = chunk_insert((*ct).chunk, "Not finished");
+            core_targets.push(build_core_target(&*ct, true));
         }
-        core_targets.push(build_core_target(*ct, cbbox));
     }
 
     let result = librepo_core::downloader::download(&mut core_targets, failfast != 0, persist_checksum_cache);
@@ -386,29 +411,14 @@ pub unsafe extern "C" fn lr_download_single_cb(
         slots: (0..ctargets.len()).map(|_| std::cell::RefCell::new((0.0, 0.0))).collect(),
     }));
 
-    let cbboxes: Vec<Box<CbBox>> = unsafe {
-        ctargets
-            .iter()
-            .map(|ct| {
-                let t = &**ct;
-                Box::new(CbBox {
-                    progresscb: None,
-                    endcb: t.endcb,
-                    mirrorfailurecb: None,
-                    cbdata: t.cbdata,
-                })
-            })
-            .collect()
-    };
-
     let mut core_targets: Vec<CoreTarget> = Vec::with_capacity(ctargets.len());
-    for (i, ct) in ctargets.iter().enumerate() {
-        unsafe {
-            lr_downloadtarget_reset(*ct);
-            (**ct).rcode = LrRc::Unfinished.code();
-            (**ct).err = chunk_insert((**ct).chunk, "Not finished");
-        }
-        let mut core = build_core_target(*ct, &cbboxes[i]);
+    for (i, &ct) in ctargets.iter().enumerate() {
+        let mut core = unsafe {
+            lr_downloadtarget_reset(ct);
+            (*ct).rcode = LrRc::Unfinished.code();
+            (*ct).err = chunk_insert((*ct).chunk, "Not finished");
+            build_core_target(&*ct, false)
+        };
 
         let sh = Rc::clone(&shared);
         let idx = i;
@@ -621,6 +631,71 @@ pub unsafe extern "C" fn lr_packagetarget_free(target: *mut LrPackageTarget) {
     }
 }
 
+fn prepare_package_destination(
+    dest: Option<String>,
+    basename: &str,
+    mut resume: bool,
+    expected_size: i64,
+) -> (String, bool, i64) {
+    let (path, dest_metadata) = match dest {
+        Some(dest) => {
+            let metadata = std::fs::metadata(&dest);
+            if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
+                (librepo_core::util::pathconcat(&[&dest, basename]), None)
+            } else {
+                (dest, Some(metadata))
+            }
+        }
+        None => (basename.to_string(), None),
+    };
+
+    let mut actual_size = -1;
+    if resume && expected_size > 0 {
+        // If dest was the final path, reuse its lookup even if it failed.
+        if let Ok(metadata) = dest_metadata.unwrap_or_else(|| std::fs::metadata(&path)) {
+            actual_size = metadata.len() as i64;
+            if expected_size < actual_size {
+                resume = false;
+            }
+        }
+    }
+
+    (path, resume, actual_size)
+}
+
+#[cfg(test)]
+mod package_resume_tests {
+    use super::*;
+
+    #[test]
+    fn resume_size_checks_resolved_path_only_with_positive_expected_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("package.rpm");
+        let missing = dir.path().join("missing.rpm");
+        let symlink_loop = dir.path().join("loop.rpm");
+        std::fs::write(&package, b"data").unwrap();
+        std::os::unix::fs::symlink("loop.rpm", &symlink_loop).unwrap();
+
+        for (dest, basename, expected_path, resume, expected_size, expected_resume, actual_size) in [
+            (dir.path(), "package.rpm", package.as_path(), true, 4, true, 4),
+            (&package, "unused", &package, true, 5, true, 4),
+            (&package, "unused", &package, true, 3, false, 4),
+            (&package, "unused", &package, true, 0, true, -1),
+            (&package, "unused", &package, true, -1, true, -1),
+            (&package, "unused", &package, false, 4, false, -1),
+            (dir.path(), "missing.rpm", &missing, true, 4, true, -1),
+            (&missing, "unused", &missing, true, 4, true, -1),
+            (&symlink_loop, "unused", &symlink_loop, true, 4, true, -1),
+        ] {
+            let dest = dest.to_str().unwrap().to_string();
+            assert_eq!(
+                prepare_package_destination(Some(dest), basename, resume, expected_size),
+                (expected_path.to_str().unwrap().to_string(), expected_resume, actual_size),
+            );
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_packages(
     targets: *mut GSList,
@@ -663,39 +738,17 @@ pub unsafe extern "C" fn lr_download_packages(
                     }
                 }
 
-                // Compute the destination filename
+                // Resolve the destination and check its size for resume
                 let rel = cstr(p.relative_url);
                 let unescaped = uri_unescape(&rel);
                 let basename = unescaped.rsplit('/').next().unwrap_or(&unescaped);
-                let local_path: String = match cstr_opt(p.dest) {
-                    Some(dest) => {
-                        if std::fs::metadata(&dest)
-                            .map(|m| m.is_dir())
-                            .unwrap_or(false)
-                        {
-                            librepo_core::util::pathconcat(&[&dest, basename])
-                        } else {
-                            dest
-                        }
-                    }
-                    None => basename.to_string(),
-                };
+                let (local_path, doresume, realsize) = prepare_package_destination(
+                    cstr_opt(p.dest),
+                    basename,
+                    p.resume != 0,
+                    p.expectedsize,
+                );
                 p.local_path = chunk_insert(p.chunk, &local_path);
-
-                // Resume logic
-                let mut doresume = p.resume != 0;
-                let mut realsize: i64 = -1;
-                if doresume && std::fs::metadata(&local_path).is_ok() && p.expectedsize > 0 {
-                    match std::fs::metadata(&local_path) {
-                        Ok(m) => {
-                            realsize = m.len() as i64;
-                            if p.expectedsize < realsize {
-                                doresume = false;
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
 
                 // Already-downloaded
                 if doresume && realsize != -1 && realsize == p.expectedsize {
@@ -981,7 +1034,7 @@ pub unsafe extern "C" fn lr_download_metadata(
 ) -> glib_ffi::gboolean {
     // Multi-repo metadata download: per metadata target, run the perform
     // flow and accumulate errors into the target's err list.
-    let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
+    let domain = rcodes_ffi::lr_yum_error_quark();
     guard_bool(err, domain, || {
         let mtargets: Vec<*mut LrMetadataTarget> = unsafe {
             let mut v = Vec::new();

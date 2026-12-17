@@ -8,14 +8,17 @@
 //! FFI for mirrorlist, metalink, repomd parsers, url_substitution and
 //! lrmirrorlist.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::os::unix::io::FromRawFd;
 
 use librepo_core::metalink::MetalinkHash;
 use librepo_core::rcodes::LrRc;
 
-use crate::error::{guard_bool, cstr, cstr_opt, chunk_insert, chunk_insert_opt, guard, slist_push_str, strdup_rust};
+use crate::error::{
+    chunk_insert, chunk_insert_opt, cstr, cstr_opt, guard, guard_bool, strdup_rust,
+};
 use crate::glib_ffi::{self, GError, GSList};
+use crate::rcodes_ffi;
 use crate::targets::{
     LrMetalink, LrMetalinkAlternate, LrMetalinkHash, LrMetalinkUrl, LrMirrorlist, LrVar,
     LrYumDistroTag, LrYumRepoMd, LrYumRepoMdRecord,
@@ -64,17 +67,16 @@ pub unsafe extern "C" fn lr_urlvars_set(
         }
     }
     let vars = librepo_core::url_substitution::urlvars_set(vars, &var_s, value_s.as_deref());
-    // Rebuild GSList in the same order (append)
-    let mut out: *mut GSList = std::ptr::null_mut();
+    let mut out = glib_ffi::GsListBuilder::default();
     for v in &vars {
         unsafe {
             let lv = glib_ffi::g_malloc0(std::mem::size_of::<LrVar>()) as *mut LrVar;
             (*lv).var = strdup_rust(&v.var);
             (*lv).val = strdup_rust(&v.val);
-            out = glib_ffi::g_slist_append(out, lv as *mut c_void);
+            out.push(lv.cast());
         }
     }
-    out
+    out.finish()
 }
 
 unsafe extern "C" fn free_lrv(v: *mut c_void) {
@@ -95,28 +97,51 @@ pub unsafe extern "C" fn lr_urlvars_free(list: *mut GSList) {
     }
 }
 
+/// Borrowing view of an `LrUrlVars` GSList: yields `(name, value)` byte
+/// slices straight out of the C nodes, so no per-call copy is made.
+#[derive(Clone)]
+struct UrlVarsIter<'a> {
+    node: *const GSList,
+    _list: std::marker::PhantomData<&'a GSList>,
+}
+
+impl<'a> Iterator for UrlVarsIter<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        unsafe {
+            while !self.node.is_null() {
+                let lv = (*self.node).data as *const LrVar;
+                self.node = (*self.node).next;
+                if !lv.is_null() && !(*lv).var.is_null() && !(*lv).val.is_null() {
+                    return Some((
+                        CStr::from_ptr((*lv).var).to_bytes(),
+                        CStr::from_ptr((*lv).val).to_bytes(),
+                    ));
+                }
+            }
+            None
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_url_substitute(
     url: *const c_char,
     list: *mut GSList,
 ) -> *mut c_char {
-    let url_s = cstr(url);
-    let mut vars: Vec<librepo_core::url_substitution::LrVar> = Vec::new();
-    let mut cur = list;
-    unsafe {
-        while !cur.is_null() {
-            let lv = (*cur).data as *mut LrVar;
-            if !lv.is_null() {
-                vars.push(librepo_core::url_substitution::LrVar {
-                    var: cstr((*lv).var),
-                    val: cstr((*lv).val),
-                });
-            }
-            cur = (*cur).next;
-        }
-    }
-    let result = librepo_core::url_substitution::url_substitute(&url_s, &vars);
-    unsafe { strdup_rust(&result) }
+    let url_b: &[u8] = if url.is_null() {
+        b""
+    } else {
+        unsafe { CStr::from_ptr(url) }.to_bytes()
+    };
+    let vars = UrlVarsIter {
+        node: list,
+        _list: std::marker::PhantomData,
+    };
+    let mut out = Vec::with_capacity(url_b.len() + 32);
+    librepo_core::url_substitution::url_substitute_into(&mut out, url_b, vars);
+    unsafe { glib_ffi::strdup_bytes(&out) }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,7 +162,7 @@ pub unsafe extern "C" fn lr_mirrorlist_parse_file(
     fd: c_int,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::MIRRORLIST) };
+    let domain = rcodes_ffi::lr_mirrorlist_error_quark();
     guard_bool(err, domain, || {
         let ml = unsafe {
             mirrorlist
@@ -151,9 +176,8 @@ pub unsafe extern "C" fn lr_mirrorlist_parse_file(
         unsafe {
             glib_ffi::g_slist_free_full(ml.urls, Some(free_cstring_list_item));
             ml.urls = std::ptr::null_mut();
-            for url in &parsed.urls {
-                ml.urls = slist_push_str(ml.urls, url);
-            }
+            ml.urls =
+                glib_ffi::gslist_from_iter(parsed.urls.iter().map(|url| strdup_rust(url).cast()));
         }
         Ok(())
     })
@@ -194,17 +218,17 @@ pub unsafe extern "C" fn lr_metalink_init() -> *mut LrMetalink {
 }
 
 fn hashes_to_slist(hashes: &[MetalinkHash]) -> *mut GSList {
-    let mut list: *mut GSList = std::ptr::null_mut();
+    let mut list = glib_ffi::GsListBuilder::default();
     unsafe {
         for h in hashes {
             let ch = glib_ffi::g_malloc0(std::mem::size_of::<LrMetalinkHash>())
                 as *mut LrMetalinkHash;
             (*ch).type_ = strdup_rust(&h.type_);
             (*ch).value = strdup_rust(&h.value);
-            list = glib_ffi::g_slist_append(list, ch as *mut c_void);
+            list.push(ch.cast());
         }
     }
-    list
+    list.finish()
 }
 
 #[no_mangle]
@@ -216,7 +240,7 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
     warningcb_data: *mut c_void,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::METALINK) };
+    let domain = rcodes_ffi::lr_metalink_error_quark();
     guard_bool(err, domain, || {
         let ml = unsafe {
             metalink
@@ -276,7 +300,7 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
             (*ml).timestamp = parsed.timestamp;
             (*ml).size = parsed.size;
             (*ml).hashes = hashes_to_slist(&parsed.hashes);
-            let mut urls: *mut GSList = std::ptr::null_mut();
+            let mut urls = glib_ffi::GsListBuilder::default();
             for u in &parsed.urls {
                 let cu = glib_ffi::g_malloc0(std::mem::size_of::<LrMetalinkUrl>())
                     as *mut LrMetalinkUrl;
@@ -285,19 +309,19 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
                 (*cu).location = opt_strdup(&u.location);
                 (*cu).preference = u.preference;
                 (*cu).url = strdup_rust(&u.url);
-                urls = glib_ffi::g_slist_append(urls, cu as *mut c_void);
+                urls.push(cu.cast());
             }
-            (*ml).urls = urls;
-            let mut alternates: *mut GSList = std::ptr::null_mut();
+            (*ml).urls = urls.finish();
+            let mut alternates = glib_ffi::GsListBuilder::default();
             for a in &parsed.alternates {
                 let ca = glib_ffi::g_malloc0(std::mem::size_of::<LrMetalinkAlternate>())
                     as *mut LrMetalinkAlternate;
                 (*ca).timestamp = a.timestamp;
                 (*ca).size = a.size;
                 (*ca).hashes = hashes_to_slist(&a.hashes);
-                alternates = glib_ffi::g_slist_append(alternates, ca as *mut c_void);
+                alternates.push(ca.cast());
             }
-            (*ml).alternates = alternates;
+            (*ml).alternates = alternates.finish();
         }
         Ok(())
     })
@@ -406,7 +430,7 @@ pub unsafe extern "C" fn lr_yum_repomd_parse_file(
     warningcb_data: *mut c_void,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOMD) };
+    let domain = rcodes_ffi::lr_repomd_error_quark();
     guard_bool(err, domain, || {
         let rm = unsafe {
             repomd
@@ -470,35 +494,30 @@ pub unsafe extern "C" fn lr_yum_repomd_parse_file(
             rm.repoid = chunk_insert_opt(chunk, parsed.repoid.as_deref());
             rm.repoid_type = chunk_insert_opt(chunk, parsed.repoid_type.as_deref());
 
-            let mut repo_tags: *mut GSList = std::ptr::null_mut();
-            for t in &parsed.repo_tags {
-                repo_tags = glib_ffi::g_slist_append(
-                    repo_tags,
-                    chunk_insert(chunk, t) as *mut c_void,
-                );
-            }
-            rm.repo_tags = repo_tags;
+            rm.repo_tags = glib_ffi::gslist_from_iter(
+                parsed
+                    .repo_tags
+                    .iter()
+                    .map(|t| chunk_insert(chunk, t).cast()),
+            );
+            rm.content_tags = glib_ffi::gslist_from_iter(
+                parsed
+                    .content_tags
+                    .iter()
+                    .map(|t| chunk_insert(chunk, t).cast()),
+            );
 
-            let mut content_tags: *mut GSList = std::ptr::null_mut();
-            for t in &parsed.content_tags {
-                content_tags = glib_ffi::g_slist_append(
-                    content_tags,
-                    chunk_insert(chunk, t) as *mut c_void,
-                );
-            }
-            rm.content_tags = content_tags;
-
-            let mut distro_tags: *mut GSList = std::ptr::null_mut();
+            let mut distro_tags = glib_ffi::GsListBuilder::default();
             for d in &parsed.distro_tags {
                 let cd = glib_ffi::g_malloc0(std::mem::size_of::<LrYumDistroTag>())
                     as *mut LrYumDistroTag;
                 (*cd).cpeid = chunk_insert_opt(chunk, d.cpeid.as_deref());
                 (*cd).tag = chunk_insert(chunk, &d.tag);
-                distro_tags = glib_ffi::g_slist_append(distro_tags, cd as *mut c_void);
+                distro_tags.push(cd.cast());
             }
-            rm.distro_tags = distro_tags;
+            rm.distro_tags = distro_tags.finish();
 
-            let mut records: *mut GSList = std::ptr::null_mut();
+            let mut records = glib_ffi::GsListBuilder::default();
             for r in &parsed.records {
                 let rec_chunk = glib_ffi::g_string_chunk_new(0);
                 let cr = glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoMdRecord>())
@@ -520,9 +539,9 @@ pub unsafe extern "C" fn lr_yum_repomd_parse_file(
                 (*cr).size_header = r.size_header;
                 (*cr).db_version = r.db_version;
                 (*cr).chunk = rec_chunk;
-                records = glib_ffi::g_slist_append(records, cr as *mut c_void);
+                records.push(cr.cast());
             }
-            rm.records = records;
+            rm.records = records.finish();
         }
         Ok(())
     })
@@ -592,7 +611,7 @@ pub unsafe extern "C" fn lr_yum_repomd_get_highest_timestamp(
     repomd: *mut LrYumRepoMd,
     err: *mut *mut GError,
 ) -> i64 {
-    let domain = unsafe { glib_ffi::quark(librepo_core::rcodes::quarks::REPOMD) };
+    let domain = rcodes_ffi::lr_repomd_error_quark();
     guard(err, domain, || {
         let rm = unsafe {
             repomd
@@ -649,7 +668,10 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_url(
     let url_s = cstr(url);
     let vars = urlvars_to_vec(urlvars);
     let im = librepo_core::lrmirrorlist::append_url(Vec::new(), &url_s, &vars);
-    append_im_to_slist(list, im.first())
+    match im.first() {
+        Some(m) => glib_ffi::g_slist_append(list, alloc_internal_mirror(m).cast()),
+        None => list,
+    }
 }
 
 #[no_mangle]
@@ -659,17 +681,19 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_mirrorlist(
     urlvars: *mut GSList,
 ) -> *mut GSList {
     let vars = urlvars_to_vec(urlvars);
-    let mut out = list;
+    let mut suffix = glib_ffi::GsListBuilder::default();
     if !mirrorlist.is_null() {
         let mut cur = (*mirrorlist).urls;
         while !cur.is_null() {
             let url = cstr((*cur).data as *const c_char);
             let im = librepo_core::lrmirrorlist::append_url(Vec::new(), &url, &vars);
-            out = append_im_to_slist(out, im.first());
+            if let Some(m) = im.first() {
+                suffix.push(alloc_internal_mirror(m).cast());
+            }
             cur = (*cur).next;
         }
     }
-    out
+    suffix.append_to(list)
 }
 
 #[no_mangle]
@@ -681,16 +705,16 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_metalink(
 ) -> *mut GSList {
     let vars = urlvars_to_vec(urlvars);
     let suffix_s = cstr_opt(suffix);
-    let mut out = list;
+    let mut suffix_list = glib_ffi::GsListBuilder::default();
     if !metalink.is_null() {
         // Build a core metalink view from the C struct
         let ml = c_metalink_to_core(metalink);
         let im = librepo_core::lrmirrorlist::append_metalink(Vec::new(), &ml, suffix_s.as_deref(), &vars);
         for m in &im {
-            out = append_im_to_slist(out, Some(m));
+            suffix_list.push(alloc_internal_mirror(m).cast());
         }
     }
-    out
+    suffix_list.append_to(list)
 }
 
 #[no_mangle]
@@ -698,7 +722,7 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_lrmirrorlist(
     list: *mut GSList,
     other: *mut GSList,
 ) -> *mut GSList {
-    let mut out = list;
+    let mut suffix = glib_ffi::GsListBuilder::default();
     if !other.is_null() {
         let mut cur = other;
         unsafe {
@@ -710,13 +734,13 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_lrmirrorlist(
                     (*new_im).url = strdup_rust(&cstr((*im).url));
                     (*new_im).preference = (*im).preference;
                     (*new_im).protocol = (*im).protocol;
-                    out = glib_ffi::g_slist_append(out, new_im as *mut c_void);
+                    suffix.push(new_im.cast());
                 }
                 cur = (*cur).next;
             }
         }
     }
-    out
+    suffix.append_to(list)
 }
 
 #[no_mangle]
@@ -779,22 +803,15 @@ fn urlvars_to_vec(list: *mut GSList) -> Vec<librepo_core::url_substitution::LrVa
     vars
 }
 
-unsafe fn append_im_to_slist(
-    list: *mut GSList,
-    im: Option<&librepo_core::lrmirrorlist::InternalMirror>,
-) -> *mut GSList {
-    let mut out = list;
-    if let Some(m) = im {
-        unsafe {
-            let cim = glib_ffi::g_malloc0(std::mem::size_of::<LrInternalMirrorC>())
-                as *mut LrInternalMirrorC;
-            (*cim).url = strdup_rust(&m.url);
-            (*cim).preference = m.preference;
-            (*cim).protocol = m.protocol as c_int;
-            out = glib_ffi::g_slist_append(out, cim as *mut c_void);
-        }
-    }
-    out
+unsafe fn alloc_internal_mirror(
+    m: &librepo_core::lrmirrorlist::InternalMirror,
+) -> *mut LrInternalMirrorC {
+    let cim =
+        glib_ffi::g_malloc0(std::mem::size_of::<LrInternalMirrorC>()) as *mut LrInternalMirrorC;
+    (*cim).url = strdup_rust(&m.url);
+    (*cim).preference = m.preference;
+    (*cim).protocol = m.protocol as c_int;
+    cim
 }
 
 unsafe fn c_metalink_to_core(ml: *mut LrMetalink) -> librepo_core::metalink::Metalink {
@@ -854,4 +871,48 @@ unsafe fn c_metalink_to_core(ml: *mut LrMetalink) -> librepo_core::metalink::Met
         }
     }
     core
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    #[test]
+    fn append_mirrorlist_keeps_existing_nodes_and_order_with_filtered_urls() {
+        unsafe {
+            let head =
+                lr_lrmirrorlist_append_url(null_mut(), c"https://a.example".as_ptr(), null_mut());
+            lr_lrmirrorlist_append_url(head, c"https://b.example".as_ptr(), null_mut());
+            let second = (*head).next;
+
+            let mut input = LrMirrorlist {
+                urls: glib_ffi::gslist_from_iter(
+                    [c"https://c.example", c"", c"https://d.example"]
+                        .into_iter()
+                        .map(|url| url.as_ptr().cast_mut().cast()),
+                ),
+            };
+            let result = lr_lrmirrorlist_append_mirrorlist(head, &mut input, null_mut());
+            glib_ffi::g_slist_free(input.urls);
+            let urls: Vec<_> = (*result)
+                .iter()
+                .map(|data| cstr((*data.cast::<LrInternalMirrorC>()).url))
+                .collect();
+            let result_second = (*result).next;
+            lr_lrmirrorlist_free(result);
+
+            assert_eq!(result, head);
+            assert_eq!(result_second, second);
+            assert_eq!(
+                urls,
+                [
+                    "https://a.example",
+                    "https://b.example",
+                    "https://c.example",
+                    "https://d.example"
+                ]
+            );
+        }
+    }
 }

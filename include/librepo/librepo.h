@@ -1916,7 +1916,8 @@ LrUrlVars *lr_urlvars_set(LrUrlVars *list, const char *var, const char *value);
 void lr_urlvars_free(LrUrlVars *list);
 
 /**
- * Replace the variables of a URL. `$name` and `${name}` work. Unknown
+ * Replace the variables of a URL. `$name` and `${name}` work; a name is
+ * made of letters and digits, with single underscores inside. Unknown
  * variables stay as they are.
  */
 char *lr_url_substitute(const char *url, LrUrlVars *list);

@@ -151,28 +151,29 @@ pub unsafe fn strv_to_vec(ptr: *const *const c_char) -> Vec<String> {
 /// Build a freshly malloced NULL-terminated char** from strings
 /// (caller frees with g_strfreev).
 pub unsafe fn vec_to_strv(v: &[String]) -> *mut *mut c_char {
-    let mut out: Vec<*mut c_char> = Vec::with_capacity(v.len() + 1);
-    for s in v {
-        out.push(strdup_rust(s));
+    unsafe { strv_from_iter(v.len(), v.iter().map(String::as_str)) }
+}
+
+/// Single-pass strv builder: one g_malloc0'd array of `n + 1` slots, filled
+/// straight from `iter` (at most `n` items are taken).  Everything is
+/// g_malloc'd so `g_strfreev` releases it.
+pub unsafe fn strv_from_iter<'a>(
+    n: usize,
+    iter: impl Iterator<Item = &'a str>,
+) -> *mut *mut c_char {
+    unsafe {
+        let out = glib_ffi::g_malloc0((n + 1) * std::mem::size_of::<*mut c_char>())
+            as *mut *mut c_char;
+        for (i, s) in iter.take(n).enumerate() {
+            *out.add(i) = strdup_rust(s);
+        }
+        out
     }
-    out.push(std::ptr::null_mut());
-    let box_ = out.into_boxed_slice();
-    Box::into_raw(box_) as *mut *mut c_char
 }
 
 // ---------------------------------------------------------------------------
-// GSList building from Rust data
+// GSList traversal
 // ---------------------------------------------------------------------------
-
-/// Append a malloced value (as raw pointer) to a GSList.
-pub unsafe fn slist_push_str(list: *mut GSList, s: &str) -> *mut GSList {
-    let dup = strdup_rust(s);
-    glib_ffi::g_slist_append(list, dup as *mut c_void)
-}
-
-pub unsafe fn slist_push(list: *mut GSList, p: *mut c_void) -> *mut GSList {
-    glib_ffi::g_slist_append(list, p)
-}
 
 /// Iterate a GSList yielding generic pointers.
 pub unsafe fn slist_iter(list: *const GSList) -> Vec<*mut c_void> {

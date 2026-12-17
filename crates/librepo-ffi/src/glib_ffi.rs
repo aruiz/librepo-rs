@@ -130,7 +130,7 @@ extern "C" {
     pub fn g_error_copy(error: *const GError) -> *mut GError;
 
     // Quarks
-    pub fn g_quark_from_static_string(string: *const std::ffi::c_char) -> GQuark;
+    pub fn g_quark_from_string(string: *const std::ffi::c_char) -> GQuark;
     pub fn g_quark_to_string(quark: GQuark) -> *const std::ffi::c_char;
 
     // Memory
@@ -144,6 +144,7 @@ extern "C" {
     // GSList
     pub fn g_slist_append(list: *mut GSList, data: *mut c_void) -> *mut GSList;
     pub fn g_slist_prepend(list: *mut GSList, data: *mut c_void) -> *mut GSList;
+    fn g_slist_concat(list: *mut GSList, suffix: *mut GSList) -> *mut GSList;
     pub fn g_slist_length(list: *mut GSList) -> guint;
     pub fn g_slist_nth(list: *mut GSList, n: guint) -> *mut GSList;
     pub fn g_slist_free(list: *mut GSList);
@@ -226,29 +227,65 @@ pub unsafe fn set_error(err: *mut *mut GError, domain: GQuark, code: i32, msg: &
     *err = g_error_new_literal(domain, code, c.as_ptr());
 }
 
-pub unsafe fn quark(name: &str) -> GQuark {
-    let c = leak_static_cstring(name);
-    g_quark_from_static_string(c.as_ptr())
+/// Builds a list in insertion order without scanning for the tail.
+/// Nodes use GLib's allocator; ownership of the payloads is unchanged.
+#[must_use = "finish the builder to take ownership of the list"]
+#[derive(Default)]
+pub(crate) struct GsListBuilder {
+    head: *mut GSList,
+    tail: *mut GSList,
 }
 
-/// Leak a CString so it lives for the process lifetime (quark strings,
-/// strerror results, etc.).
-pub fn leak_static_cstring(s: &str) -> &'static std::ffi::CStr {
-    let c = std::ffi::CString::new(s).unwrap_or_default();
-    Box::leak(c.into_boxed_c_str())
+impl GsListBuilder {
+    pub(crate) fn push(&mut self, data: *mut c_void) {
+        unsafe {
+            let node = g_slist_prepend(std::ptr::null_mut(), data);
+            if self.tail.is_null() {
+                self.head = node;
+            } else {
+                (*self.tail).next = node;
+            }
+            self.tail = node;
+        }
+    }
+
+    pub(crate) fn finish(self) -> *mut GSList {
+        self.head
+    }
+
+    /// Links the new nodes after `list`, preserving its head if nonempty.
+    /// `list` must be a valid, writable GSList or null.
+    pub(crate) unsafe fn append_to(self, list: *mut GSList) -> *mut GSList {
+        if self.head.is_null() {
+            list
+        } else {
+            g_slist_concat(list, self.finish())
+        }
+    }
 }
 
 /// Build a GSList (append order) from pointers.
-pub unsafe fn gslist_from_iter(iter: impl Iterator<Item = *mut c_void>) -> *mut GSList {
-    let mut list: *mut GSList = std::ptr::null_mut();
+pub fn gslist_from_iter(iter: impl Iterator<Item = *mut c_void>) -> *mut GSList {
+    let mut list = GsListBuilder::default();
     for item in iter {
-        list = g_slist_append(list, item);
+        list.push(item);
     }
-    list
+    list.finish()
 }
 
 /// Convert a Rust String to a g_strdup'd C string.
 pub unsafe fn strdup_rust(s: &str) -> *mut std::ffi::c_char {
-    let c = std::ffi::CString::new(s).unwrap_or_default();
-    g_strdup(c.as_ptr())
+    unsafe { strdup_bytes(s.as_bytes()) }
+}
+
+/// g_malloc'd NUL-terminated copy of `b` (one allocation, one copy).  A
+/// slice with an interior NUL yields an empty string.
+pub unsafe fn strdup_bytes(b: &[u8]) -> *mut std::ffi::c_char {
+    let b = if b.contains(&0) { &b[..0] } else { b };
+    unsafe {
+        let p = g_malloc(b.len() + 1) as *mut u8;
+        std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
+        *p.add(b.len()) = 0;
+        p as *mut std::ffi::c_char
+    }
 }

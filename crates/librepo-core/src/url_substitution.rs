@@ -46,81 +46,79 @@ pub fn urlvars_set(list: Vec<LrVar>, var: &str, value: Option<&str>) -> Vec<LrVa
 
 /// Implements `lr_url_substitute`.
 ///
-/// Supports `${var}` and `$var` syntaxes; var names are `[A-Za-z0-9_]+`
-/// where a trailing underscore is only included when followed by another
-/// alphanumeric char.  Unknown variables are left verbatim.  A `${var` with
-/// a missing `}` is left verbatim.
+/// Supports `${var}` and `$var` syntaxes.  A name is `[A-Za-z0-9]` runs
+/// optionally joined by single underscores: an underscore belongs to the
+/// name only when followed by an alphanumeric char (so `$a_$b` is two
+/// variables around a literal `_`).  Unknown variables are left verbatim.
+/// A `${var` with a missing `}` is left verbatim.
 pub fn url_substitute(url: &str, list: &[LrVar]) -> String {
-    if list.is_empty() {
-        return url.to_string();
-    }
+    let vars = list.iter().map(|v| (v.var.as_bytes(), v.val.as_bytes()));
+    let mut out = Vec::with_capacity(url.len());
+    url_substitute_into(&mut out, url.as_bytes(), vars);
+    // `$` and the name bytes are ASCII, so every split is on a char
+    // boundary and both inputs are valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
 
-    let bytes = url.as_bytes();
-    let mut res = String::new();
+/// Byte-level substitution, appending to `out`.  Allocation-free apart from
+/// `out` itself; `vars` yields `(name, value)` pairs in lookup order (first
+/// match wins) and is walked once per `$` that starts a candidate name.
+pub fn url_substitute_into<'a, I>(out: &mut Vec<u8>, url: &[u8], vars: I)
+where
+    I: Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+{
     let mut cur = 0usize; // scan position
     let mut p = 0usize; // start of unprocessed plain text
 
-    while cur < bytes.len() {
-        if bytes[cur] != b'$' {
+    while cur < url.len() {
+        if url[cur] != b'$' {
             cur += 1;
             continue;
         }
 
         // Variable starts; plain text before it must be flushed.
         if cur > p {
-            res.push_str(&url[p..cur]);
+            out.extend_from_slice(&url[p..cur]);
             p = cur;
         }
 
         let mut i = cur + 1; // past '$'
-        let bracket = i < bytes.len() && bytes[i] == b'{';
+        let bracket = i < url.len() && url[i] == b'{';
         if bracket {
             i += 1;
         }
-        let varname_start = i;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric()
-                || (bytes[i] == b'_'
-                    && i + 1 < bytes.len()
-                    && bytes[i + 1].is_ascii_alphanumeric()))
+        let name_start = i;
+        while i < url.len()
+            && (url[i].is_ascii_alphanumeric()
+                || (url[i] == b'_' && i + 1 < url.len() && url[i + 1].is_ascii_alphanumeric()))
         {
             i += 1;
         }
-        let varname_end = i;
 
         // Try to substitute; if no variable matches, keep scanning from the
         // end of the attempted name but leave `p` at the '$' so the literal
         // text is preserved in the output.
         let mut substituted = false;
-        if varname_end != varname_start
-            && (!bracket || (i < bytes.len() && bytes[i] == b'}'))
-        {
-            let name = &url[varname_start..varname_end];
-            for vv in list {
-                if vv.var == name {
-                    if bracket {
-                        i += 1;
-                    }
-                    res.push_str(&vv.val);
-                    cur = i;
-                    p = i;
-                    substituted = true;
-                    break;
+        if i != name_start && (!bracket || (i < url.len() && url[i] == b'}')) {
+            let name = &url[name_start..i];
+            if let Some((_, val)) = vars.clone().find(|(k, _)| *k == name) {
+                if bracket {
+                    i += 1;
                 }
+                out.extend_from_slice(val);
+                cur = i;
+                p = i;
+                substituted = true;
             }
         }
         if !substituted {
-            // Resume after the '$' (or after the attempted name); the
-            // literal "$..." text is emitted via a later flush.
             cur = if i > cur + 1 { i } else { cur + 1 };
         }
     }
 
-    if p < bytes.len() {
-        res.push_str(&url[p..]);
+    if p < url.len() {
+        out.extend_from_slice(&url[p..]);
     }
-
-    res
 }
 
 #[cfg(test)]
@@ -172,5 +170,13 @@ mod tests {
         );
         // Empty list: verbatim copy
         assert_eq!(url_substitute("plain", &[]), "plain");
+    }
+
+    #[test]
+    fn bytes_path_is_byte_exact_and_first_match_wins() {
+        let vars: Vec<(&[u8], &[u8])> = vec![(b"a", b"\xff1"), (b"a", b"shadowed")];
+        let mut out = Vec::new();
+        url_substitute_into(&mut out, b"\xfe/$a/${a}/$b", vars.iter().copied());
+        assert_eq!(out, b"\xfe/\xff1/\xff1/$b");
     }
 }
