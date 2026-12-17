@@ -12,12 +12,16 @@
 //! wraps it into the C ABI (GLib flavored) expected by librepo consumers.
 
 pub mod checksum;
+pub mod curl;
+pub mod downloader;
+pub mod handle;
 pub mod lrmirrorlist;
 pub mod metalink;
 pub mod mirrorlist;
 pub mod rcodes;
 pub mod repomd;
 pub mod url_substitution;
+pub mod util;
 pub mod xmlparser;
 
 /// Library version.
