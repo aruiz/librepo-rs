@@ -38,6 +38,20 @@ impl ChecksumType {
         self as i32
     }
 
+    /// Parse from the raw C enum value.
+    pub fn from_code(code: u32) -> Option<ChecksumType> {
+        Some(match code {
+            0 => ChecksumType::Unknown,
+            1 => ChecksumType::Md5,
+            2 => ChecksumType::Sha1,
+            3 => ChecksumType::Sha224,
+            4 => ChecksumType::Sha256,
+            5 => ChecksumType::Sha384,
+            6 => ChecksumType::Sha512,
+            _ => return None,
+        })
+    }
+
     /// Implements `lr_checksum_type` (case-insensitive names).
     pub fn from_name(type_: &str) -> ChecksumType {
         if type_.len() > 7 {
@@ -142,6 +156,13 @@ impl ChecksumCtx {
 
     /// Read exactly `len` bytes (len < 0 means "until EOF").
     pub fn update_fd(&mut self, mut fd: std::fs::File, len: i64) -> LrResult<()> {
+        // Always hash from the beginning
+        fd.seek(SeekFrom::Start(0)).map_err(|e| {
+            LrError::new(
+                LrRc::Io,
+                format!("Cannot seek to the begin of the file: {}", e),
+            )
+        })?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut remaining = len;
         loop {
@@ -284,10 +305,6 @@ pub fn checksum_fd_compare_digest(
     mut caching: bool,
 ) -> LrResult<(bool, Option<String>)> {
     use std::os::unix::io::AsRawFd as _;
-
-    if expected.is_empty() {
-        return Err(LrError::new(LrRc::BadFuncArg, "No expected checksum passed"));
-    }
 
     // Nanosecond-precision mtime.
     let mut timestamp: i64 = -1;

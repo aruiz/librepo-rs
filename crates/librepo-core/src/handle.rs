@@ -329,7 +329,7 @@ pub struct Handle {
         Option<Rc<RefCell<dyn FnMut(f64, f64) -> crate::handle::CbReturn>>>,
     /// Rust-side handle-mirror-failure callback (msg, url, metadata).
     pub hmf_closure:
-        Option<Rc<RefCell<dyn FnMut(&str, &str, &str) -> crate::handle::CbReturn>>>,
+        Option<Rc<RefCell<dyn FnMut(String, String, String) -> crate::handle::CbReturn>>>,
     pub ignoremissing: bool,
     pub interruptible: bool,
     pub yumdlist: Option<Vec<String>>,

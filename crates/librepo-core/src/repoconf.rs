@@ -409,6 +409,11 @@ pub struct RepoConf {
 }
 
 impl RepoConf {
+    /// The repo id (group name).
+    pub fn id_str(&self) -> String {
+        self.id.clone()
+    }
+
     fn kf<R>(&self, f: impl FnOnce(&KeyFile) -> LrResult<R>) -> LrResult<R> {
         let file = self.file.borrow();
         f(&file.kf)
@@ -533,6 +538,18 @@ impl RepoConf {
         self.set_string(key, Some(s));
         Ok(())
     }
+
+    /// Save this config's file (only when modified).  Works without the
+    /// parent `RepoConfs`.
+    pub fn save(&self) -> LrResult<()> {
+        let f = self.file.borrow();
+        if !f.modified {
+            return Ok(());
+        }
+        let data = f.kf.to_data();
+        std::fs::write(&f.path, data)
+            .map_err(|e| LrError::new(LrRc::KeyFile, format!("Cannot save: {}", e)))
+    }
 }
 
 /// `LrYumRepoConfs`
@@ -630,25 +647,17 @@ impl RepoConfs {
         &self.confs
     }
 
-    /// Save all configs loaded from the same file, only when modified.
-    pub fn save_conf(&self, conf: &RepoConf) -> LrResult<()> {
-        self.save_file(&conf.file)
-    }
-
-    fn save_file(&self, file: &Rc<RefCell<RepoFile>>) -> LrResult<()> {
-        let f = file.borrow();
-        if !f.modified {
-            return Ok(());
-        }
-        let data = f.kf.to_data();
-        std::fs::write(&f.path, data)
-            .map_err(|e| LrError::new(LrRc::KeyFile, format!("Cannot save: {}", e)))
-    }
-
     /// `lr_yum_repoconfs_save`: save all files.
     pub fn save_all(&self) -> LrResult<()> {
         for f in &self.files {
-            self.save_file(f)?;
+            let modified = f.borrow().modified;
+            if !modified {
+                continue;
+            }
+            let data = f.borrow().kf.to_data();
+            let path = f.borrow().path.clone();
+            std::fs::write(&path, data)
+                .map_err(|e| LrError::new(LrRc::KeyFile, format!("Cannot save: {}", e)))?;
         }
         Ok(())
     }

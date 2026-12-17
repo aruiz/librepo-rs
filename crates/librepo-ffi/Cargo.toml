@@ -16,11 +16,12 @@ description = "C ABI (GLib-flavored) wrapper around librepo-core, API/ABI compat
 name = "repo"
 crate-type = ["cdylib", "rlib"]
 
+[build-dependencies]
+cc = "1.14"
+
 [dependencies]
 librepo-core = { path = "../librepo-core" }
 libc = { workspace = true }
-glib = { workspace = true }
-gio = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

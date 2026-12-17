@@ -7,5 +7,36 @@
 
 //! librepo-ffi: C ABI (GLib-flavored) wrapper around librepo-core, API/ABI
 //! compatible with librepo.
+//!
+//! Variadic entry points (lr_handle_setopt, lr_handle_getinfo,
+//! lr_result_getinfo, lr_yum_repoconf_getinfo/setopt, lr_pathconcat) are
+//! implemented in shim.c (compiled and linked in via the cc build script)
+//! because defining variadic C functions from Rust is still unstable.
+//! The shim forwards to the typed `rust_lr_*` exports of this crate.
 
-pub fn placeholder() {}
+pub mod downloader_ffi;
+pub mod error;
+pub mod glib_ffi;
+pub mod handle_ffi;
+pub mod misc_ffi;
+pub mod parsers_ffi;
+pub mod rcodes_ffi;
+pub mod targets;
+pub mod util_ffi;
+
+use std::sync::Once;
+
+pub static LIBREPO_INIT: Once = Once::new();
+
+// ---------------------------------------------------------------------------
+// Keep the C shim (shim.c) alive in the cdylib: referencing one symbol
+// from the shim object pulls the whole archive member (all variadic
+// entry points) into the link.
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn rust_shim_anchor();
+}
+
+#[used]
+pub static KEEP_SHIM: unsafe extern "C" fn() = rust_shim_anchor;

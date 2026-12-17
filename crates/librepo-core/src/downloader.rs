@@ -192,6 +192,9 @@ struct TransferState<'a> {
     full_url: String,
     protocol: Protocol,
     expectedsize: i64,
+    /// Content-Length expectation: full size, minus the resume offset only
+    /// when an actual resume is in effect.
+    expected_remaining: i64,
     original_offset: i64,
     byterangestart: i64,
     byterangeend: i64,
@@ -362,7 +365,7 @@ impl<'a> TransferState<'a> {
             if prefix.eq_ignore_ascii_case("Content-Length:") {
                 let value = header["Content-Length:".len()..].trim();
                 let content_length: i64 = value.parse().unwrap_or(-1);
-                let expected = self.expectedsize - self.original_offset;
+                let expected = self.expected_remaining;
                 if content_length >= 0 && content_length != expected {
                     self.header_state = HeaderState::Interrupted;
                     self.header_interrupt_reason = Some(format!(
@@ -512,12 +515,13 @@ impl<'t, 'a> Batch<'t, 'a> {
 
             let something_finished = self.check_transfer_statuses()?;
 
-            if still_running == 0 && self.running.is_empty() {
-                break;
-            }
-
+            // Schedule retries/new transfers BEFORE the break check.
             if something_finished {
                 self.prepare_next_transfers()?;
+            }
+
+            if still_running == 0 && self.running.is_empty() {
+                break;
             }
 
             let mut timeout_ms: std::ffi::c_long = 1000;
@@ -800,36 +804,54 @@ impl<'t, 'a> Batch<'t, 'a> {
         let (mut file, fd_based) = open_target_file(&self.targets[idx].spec)?;
         let raw_fd = file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
-        // Resume detection
-        let resume_allowed = self.targets[idx].spec.resume
+        // Resume detection: the whole block only runs when resume is
+        // enabled for the target.
+        let mut resume_flag = self.targets[idx].spec.resume
             && self.targets[idx].resume_count < LR_DOWNLOADER_MAXIMAL_RESUME_COUNT;
-        if self.targets[idx].original_offset == -1 {
-            let off = match &file {
-                Some(f) => {
-                    let mut f = f;
-                    f.seek(SeekFrom::End(0)).map(|p| p as i64).unwrap_or(0)
-                }
-                None => 0,
-            };
-            self.targets[idx].original_offset = off;
+        if self.targets[idx].spec.resume
+            && self.targets[idx].resume_count >= LR_DOWNLOADER_MAXIMAL_RESUME_COUNT
+        {
+            resume_flag = false;
         }
-        let mut original_offset = self.targets[idx].original_offset;
+        let mut original_offset;
         let mut resuming = false;
-        if original_offset > 0 {
-            if resume_allowed && raw_fd >= 0 && has_librepo_xattr(raw_fd) {
-                resuming = true;
+        if resume_flag {
+            if self.targets[idx].original_offset == -1 {
+                let off = match &file {
+                    Some(f) => {
+                        let mut f = f;
+                        f.seek(SeekFrom::End(0)).map(|p| p as i64).unwrap_or(0)
+                    }
+                    None => 0,
+                };
+                self.targets[idx].original_offset = off;
+            } else if self.targets[idx].original_offset > 0 {
+                // Seek the stream to the resume offset
+                if let Some(f) = file.as_mut() {
+                    let _ = f.seek(SeekFrom::Start(
+                        self.targets[idx].original_offset.max(0) as u64,
+                    ));
+                }
+            }
+            original_offset = self.targets[idx].original_offset;
+            if original_offset > 0 {
                 self.targets[idx].resume_count += 1;
-            } else {
-                // Foreign file or resume exhausted: start over
-                if let Some(f) = &file {
+            }
+            if original_offset > 0 && raw_fd >= 0 && !has_librepo_xattr(raw_fd) {
+                // Foreign file: truncate and start over
+                if let Some(f) = file.as_mut() {
                     let _ = f.set_len(0);
+                    let _ = f.seek(SeekFrom::Start(0));
                 }
                 self.targets[idx].original_offset = 0;
                 original_offset = 0;
+            } else if original_offset > 0 {
+                resuming = true;
             }
-        }
-        if let Some(f) = file.as_mut() {
-            let _ = f.seek(SeekFrom::Start(original_offset.max(0) as u64));
+        } else {
+            // No resume: write from the stream's current position;
+            // original_offset stays -1.
+            original_offset = self.targets[idx].original_offset;
         }
 
         // Streaming checksum (prepare_transfer_checksum): active when the
@@ -907,6 +929,11 @@ impl<'t, 'a> Batch<'t, 'a> {
             full_url: full_url.clone(),
             protocol,
             expectedsize,
+            expected_remaining: if resuming && original_offset > 0 {
+                expectedsize - original_offset
+            } else {
+                expectedsize
+            },
             original_offset,
             byterangestart,
             byterangeend,
@@ -1083,6 +1110,11 @@ impl<'t, 'a> Batch<'t, 'a> {
                 }
             }
         }
+        // Every finished transfer counts, so mirror-less attempts count
+        // toward num_of_tried_mirrors too.
+        if mirror_id.is_none() {
+            self.targets[idx].tried_mirrors.push(u32::MAX);
+        }
 
         // Adaptive mirror sorting
         if self.opts.adaptive_mirror_sorting {
@@ -1228,19 +1260,7 @@ impl<'t, 'a> Batch<'t, 'a> {
                 };
 
             if can_retry {
-                // Keep vs truncate partial data
-                let keep = self.targets[idx].spec.resume
-                    && err.code == LrRc::Curl
-                    && header_state != HeaderState::Interrupted
-                    && curl_code != CURLE_RANGE_ERROR;
-                if keep {
-                    // Keep partial data; re-detect offset next attempt
-                    self.targets[idx].original_offset = -1;
-                } else if let Some(f) = &mut file {
-                    let back = self.targets[idx].original_offset.max(0) as u64;
-                    let _ = f.set_len(back);
-                    let _ = f.seek(SeekFrom::Start(back));
-                }
+                // The file is left untouched on retry.
                 self.targets[idx].phase = Phase::Waiting;
                 Ok(())
             } else {
