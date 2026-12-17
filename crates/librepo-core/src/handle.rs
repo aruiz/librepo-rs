@@ -13,7 +13,9 @@
 //! transfers inherit them and share connections.
 
 use std::collections::BTreeMap;
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -237,12 +239,12 @@ pub enum OptValue {
     /// LRO_VARSUB / LRO_YUMSLIST: ownership is taken over.
     UrlVars(Vec<LrVar>),
     /// LRO_METALINK_EXCLUDE_*: compiled predicate (regex matching).
-    Regex(Box<dyn Fn(&str) -> bool + Send>),
+    Regex(std::rc::Rc<dyn Fn(&str) -> bool + Send>),
 }
 
 /// A predicate over URLs/locations for metalink filtering
 /// (GRegex-backed in the ABI layer).
-pub type ExclusionPredicate = Box<dyn Fn(&str) -> bool + Send>;
+pub type ExclusionPredicate = std::rc::Rc<dyn Fn(&str) -> bool + Send>;
 
 /// Unique handle id.
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -322,6 +324,12 @@ pub struct Handle {
     pub user_cb: Option<*mut c_void>, // LrProgressCb as raw ptr (ABI layer)
     pub user_data: *mut c_void,
     pub hmfcb: Option<*mut c_void>, // LrHandleMirrorFailureCb
+    /// Rust-side progress callback (wraps the ABI callback).
+    pub progress_closure:
+        Option<Rc<RefCell<dyn FnMut(f64, f64) -> crate::handle::CbReturn>>>,
+    /// Rust-side handle-mirror-failure callback (msg, url, metadata).
+    pub hmf_closure:
+        Option<Rc<RefCell<dyn FnMut(&str, &str, &str) -> crate::handle::CbReturn>>>,
     pub ignoremissing: bool,
     pub interruptible: bool,
     pub yumdlist: Option<Vec<String>>,
@@ -443,6 +451,8 @@ impl Handle {
             user_cb: None,
             user_data: std::ptr::null_mut(),
             hmfcb: None,
+            progress_closure: None,
+            hmf_closure: None,
             ignoremissing: false,
             interruptible: false,
             yumdlist: None,

@@ -26,6 +26,7 @@ pub mod repomd;
 pub mod url_substitution;
 pub mod util;
 pub mod xmlparser;
+pub mod yum;
 
 /// Library version.
 pub const VERSION: &str = "1.22.1";

@@ -20,7 +20,8 @@ use std::rc::Rc;
 
 use crate::checksum::{checksum_fd_compare_digest, ChecksumCtx, ChecksumType, LrError, LrResult};
 use crate::curl::*;
-use crate::handle::{CbReturn, Handle};
+pub use crate::handle::CbReturn;
+use crate::handle::Handle;
 use crate::lrmirrorlist::{detect_protocol, InternalMirror, Protocol};
 use crate::rcodes::LrRc;
 use crate::util::{is_local_path, pathconcat};
