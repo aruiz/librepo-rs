@@ -12,7 +12,6 @@
 //! easy handle that the downloader `curl_easy_duphandle`s per transfer, so
 //! transfers inherit them and share connections.
 
-use std::collections::BTreeMap;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -20,7 +19,7 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::checksum::{LrError, LrResult};
+use crate::rcodes::{LrError, LrResult};
 use crate::curl::*;
 use crate::lrmirrorlist::InternalMirror;
 use crate::metalink::Metalink;
@@ -98,58 +97,6 @@ pub mod lro {
     pub const METALINK_EXCLUDE_DOMAIN: i32 = 66;
     pub const METALINK_EXCLUDE_LOCATION: i32 = 67;
     pub const SENTINEL: i32 = 68;
-}
-
-/// LRI_* info option numbers.
-pub mod lri {
-    pub const UPDATE: i32 = 0;
-    pub const URLS: i32 = 1;
-    pub const MIRRORLIST: i32 = 2;
-    pub const MIRRORLISTURL: i32 = 3;
-    pub const METALINKURL: i32 = 4;
-    pub const LOCAL: i32 = 5;
-    pub const PROGRESSCB: i32 = 6;
-    pub const PROGRESSDATA: i32 = 7;
-    pub const DESTDIR: i32 = 8;
-    pub const REPOTYPE: i32 = 9;
-    pub const USERAGENT: i32 = 10;
-    pub const YUMDLIST: i32 = 11;
-    pub const YUMBLIST: i32 = 12;
-    pub const FETCHMIRRORS: i32 = 13;
-    pub const MAXMIRRORTRIES: i32 = 14;
-    pub const VARSUB: i32 = 15;
-    pub const MIRRORS: i32 = 16;
-    pub const METALINK: i32 = 17;
-    pub const FASTESTMIRROR: i32 = 18;
-    pub const FASTESTMIRRORCACHE: i32 = 19;
-    pub const FASTESTMIRRORMAXAGE: i32 = 20;
-    pub const HMFCB: i32 = 21;
-    pub const SSLVERIFYPEER: i32 = 22;
-    pub const SSLVERIFYHOST: i32 = 23;
-    pub const IPRESOLVE: i32 = 24;
-    pub const ALLOWEDMIRRORFAILURES: i32 = 25;
-    pub const ADAPTIVEMIRRORSORTING: i32 = 26;
-    pub const GNUPGHOMEDIR: i32 = 27;
-    pub const FASTESTMIRRORTIMEOUT: i32 = 28;
-    pub const HTTPHEADER: i32 = 29;
-    pub const OFFLINE: i32 = 30;
-    pub const SSLCLIENTCERT: i32 = 31;
-    pub const SSLCLIENTKEY: i32 = 32;
-    pub const SSLCACERT: i32 = 33;
-    pub const LOWSPEEDTIME: i32 = 34;
-    pub const LOWSPEEDLIMIT: i32 = 35;
-    pub const HTTPAUTHMETHODS: i32 = 36;
-    pub const PROXYAUTHMETHODS: i32 = 37;
-    pub const FTPUSEEPSV: i32 = 38;
-    pub const YUMSLIST: i32 = 39;
-    pub const CACHEDIR: i32 = 40;
-    pub const SSLVERIFYSTATUS: i32 = 41;
-    pub const PROXY_SSLVERIFYPEER: i32 = 42;
-    pub const PROXY_SSLVERIFYHOST: i32 = 43;
-    pub const PROXY_SSLCLIENTCERT: i32 = 44;
-    pub const PROXY_SSLCLIENTKEY: i32 = 45;
-    pub const PROXY_SSLCACERT: i32 = 46;
-    pub const SENTINEL: i32 = 47;
 }
 
 /// Repo types (`LrRepotype`).
@@ -387,7 +334,6 @@ pub struct Handle {
     pub urls_mirrors: Vec<InternalMirror>,
     pub internal_mirrorlist: Vec<InternalMirror>,
     pub metalink: Option<Metalink>,
-    pub metalink_raw: Option<std::rc::Rc<std::cell::RefCell<Metalink>>>,
 
     // Exclusion predicates (GRegex in the ABI layer)
     pub metalink_exclude_domain: Option<ExclusionPredicate>,
@@ -508,7 +454,6 @@ impl Handle {
             urls_mirrors: Vec::new(),
             internal_mirrorlist: Vec::new(),
             metalink: None,
-            metalink_raw: None,
             metalink_exclude_domain: None,
             metalink_exclude_location: None,
         })
@@ -536,7 +481,6 @@ impl Handle {
             }
             self.metalink_mirrors.clear();
             self.metalink = None;
-            self.metalink_raw = None;
         }
     }
 

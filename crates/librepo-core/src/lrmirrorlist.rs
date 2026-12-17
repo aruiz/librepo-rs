@@ -119,16 +119,6 @@ pub fn append_lrmirrorlist(
     list
 }
 
-/// The nth mirror; panics when out of range.
-pub fn nth<'a>(list: &'a [InternalMirror], nth: usize) -> Option<&'a InternalMirror> {
-    list.get(nth)
-}
-
-/// The URL of the nth mirror.
-pub fn nth_url(list: &[InternalMirror], idx: usize) -> Option<String> {
-    nth(list, idx).map(|m| m.url.clone())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,17 +136,16 @@ mod tests {
     }
 
     #[test]
-    fn append_and_nth() {
+    fn append_and_index() {
         let list = append_url(Vec::new(), "http://$foo/bar", &[LrVar {
             var: "foo".into(),
             val: "a".into(),
         }]);
         let list = append_url(list, "", &[]);
         assert_eq!(list.len(), 1);
-        assert_eq!(nth_url(&list, 0).unwrap(), "http://a/bar");
-        assert_eq!(nth(&list, 0).unwrap().preference, 100);
-        assert_eq!(nth(&list, 0).unwrap().protocol, Protocol::Http);
-        assert!(nth(&list, 1).is_none());
+        assert_eq!(list[0].url, "http://a/bar");
+        assert_eq!(list[0].preference, 100);
+        assert_eq!(list[0].protocol, Protocol::Http);
     }
 
     #[test]

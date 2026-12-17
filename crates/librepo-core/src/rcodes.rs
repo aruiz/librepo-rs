@@ -69,104 +69,94 @@ impl LrRc {
 
     /// Parse from raw code.
     pub fn from_code(code: i32) -> Option<LrRc> {
-        use LrRc::*;
-        Some(match code {
-            0 => Ok,
-            1 => BadFuncArg,
-            2 => BadOptArg,
-            3 => UnknownOpt,
-            4 => CurlSetopt,
-            5 => AlreadyUsedResult,
-            6 => IncompleteResult,
-            7 => CurlDup,
-            8 => Curl,
-            9 => CurlM,
-            10 => BadStatus,
-            11 => TemporaryErr,
-            12 => NotLocal,
-            13 => CannotCreateDir,
-            14 => Io,
-            15 => MlBad,
-            16 => MlXml,
-            17 => BadChecksum,
-            18 => RepomdXml,
-            19 => NoUrl,
-            20 => CannotCreateTmp,
-            21 => UnknownChecksum,
-            22 => BadUrl,
-            23 => GpgNotSupported,
-            24 => GpgError,
-            25 => BadGpg,
-            26 => IncompleteRepo,
-            27 => Interrupted,
-            28 => Sigaction,
-            29 => AlreadyDownloaded,
-            30 => Unfinished,
-            31 => Select,
-            32 => OpenSsl,
-            33 => Memory,
-            34 => XmlParser,
-            35 => CbInterrupted,
-            36 => Repomd,
-            37 => Value,
-            38 => NotSet,
-            39 => File,
-            40 => KeyFile,
-            41 => Zck,
-            _ => return None,
-        })
+        RC_TABLE
+            .iter()
+            .find(|(c, _, _)| *c == code)
+            .map(|&(_, rc, _)| rc)
     }
 }
 
+/// Single source for the code <-> variant <-> message triplets, keeping
+/// `from_code` and `strerror` in sync.  Numeric values are the frozen C ABI.
+const RC_TABLE: &[(i32, LrRc, &str)] = &[
+    (0, LrRc::Ok, "No error"),
+    (1, LrRc::BadFuncArg, "Bad function argument(s)"),
+    (2, LrRc::BadOptArg, "Bad argument of a handle option"),
+    (3, LrRc::UnknownOpt, "Unknown option"),
+    (4, LrRc::CurlSetopt, "curl_*_setopt() failed (too old curl version?)"),
+    (5, LrRc::AlreadyUsedResult, "LrResult object is not clean"),
+    (6, LrRc::IncompleteResult, "LrResult object doesn't contain all needed info"),
+    (7, LrRc::CurlDup, "Cannot duplicate curl handle"),
+    (8, LrRc::Curl, "An Curl handle error"),
+    (9, LrRc::CurlM, "An Curl multi handle error"),
+    (10, LrRc::BadStatus, "Error HTTP/FTP status code"),
+    (11, LrRc::TemporaryErr, "Temporary error (operation timeout, ...), next try could work"),
+    (12, LrRc::NotLocal, "Repository URL is not a local path"),
+    (13, LrRc::CannotCreateDir, "Cannot create output directory"),
+    (14, LrRc::Io, "Input/Output error"),
+    (15, LrRc::MlBad, "Bad mirrorlist or metalink file"),
+    (16, LrRc::MlXml, "Metalink XML parse error"),
+    (17, LrRc::BadChecksum, "Bad checksum"),
+    (18, LrRc::RepomdXml, "repomd.xml XML parse error"),
+    (19, LrRc::NoUrl, "Usable URL not found"),
+    (20, LrRc::CannotCreateTmp, "Cannot create temp directory"),
+    (21, LrRc::UnknownChecksum, "Unknown type of checksum is needed to verify one or more file(s)"),
+    (22, LrRc::BadUrl, "Bad URL specified"),
+    (23, LrRc::GpgNotSupported, "GPGME protocol is not supported"),
+    (24, LrRc::GpgError, "Error while GPG check"),
+    (25, LrRc::BadGpg, "Bad GPG signature"),
+    (26, LrRc::IncompleteRepo, "Repository metadata are not complete"),
+    (27, LrRc::Interrupted, "Interrupted by SIGINT"),
+    (28, LrRc::Sigaction, "Cannot set own signal handler - sigaction system call failed"),
+    (29, LrRc::AlreadyDownloaded, "File already exists and checksum is ok"),
+    (30, LrRc::Unfinished, "Download wasn't or cannot be finished"),
+    (31, LrRc::Select, "select() call failed"),
+    (32, LrRc::OpenSsl, "OpenSSL library related error"),
+    (33, LrRc::Memory, "Cannot allocate more memory"),
+    (34, LrRc::XmlParser, "XML parser error"),
+    (35, LrRc::CbInterrupted, "Interrupted by user cb"),
+    (36, LrRc::Repomd, "Error in repomd.xml"),
+    (37, LrRc::Value, "Bad value (no value, unknown unit, etc.)"),
+    (38, LrRc::NotSet, "Requested option/value is not set"),
+    (39, LrRc::File, "File operation error"),
+    (40, LrRc::KeyFile, "Key file parsing error"),
+    (41, LrRc::Zck, "Zchunk error"),
+];
+
 /// Implements `lr_strerror`.
 pub fn strerror(rc: i32) -> &'static str {
-    use LrRc::*;
-    match LrRc::from_code(rc) {
-        Some(Ok) => "No error",
-        Some(BadFuncArg) => "Bad function argument(s)",
-        Some(BadOptArg) => "Bad argument of a handle option",
-        Some(UnknownOpt) => "Unknown option",
-        Some(CurlSetopt) => "curl_*_setopt() failed (too old curl version?)",
-        Some(AlreadyUsedResult) => "LrResult object is not clean",
-        Some(IncompleteResult) => "LrResult object doesn't contain all needed info",
-        Some(CurlDup) => "Cannot duplicate curl handle",
-        Some(Curl) => "An Curl handle error",
-        Some(CurlM) => "An Curl multi handle error",
-        Some(BadStatus) => "Error HTTP/FTP status code",
-        Some(TemporaryErr) => "Temporary error (operation timeout, ...), next try could work",
-        Some(NotLocal) => "Repository URL is not a local path",
-        Some(CannotCreateDir) => "Cannot create output directory",
-        Some(Io) => "Input/Output error",
-        Some(MlBad) => "Bad mirrorlist or metalink file",
-        Some(MlXml) => "Metalink XML parse error",
-        Some(BadChecksum) => "Bad checksum",
-        Some(RepomdXml) => "repomd.xml XML parse error",
-        Some(NoUrl) => "Usable URL not found",
-        Some(CannotCreateTmp) => "Cannot create temp directory",
-        Some(UnknownChecksum) => "Unknown type of checksum is needed to verify one or more file(s)",
-        Some(BadUrl) => "Bad URL specified",
-        Some(GpgNotSupported) => "GPGME protocol is not supported",
-        Some(GpgError) => "Error while GPG check",
-        Some(BadGpg) => "Bad GPG signature",
-        Some(IncompleteRepo) => "Repository metadata are not complete",
-        Some(Interrupted) => "Interrupted by SIGINT",
-        Some(Sigaction) => "Cannot set own signal handler - sigaction system call failed",
-        Some(AlreadyDownloaded) => "File already exists and checksum is ok",
-        Some(Unfinished) => "Download wasn't or cannot be finished",
-        Some(Select) => "select() call failed",
-        Some(OpenSsl) => "OpenSSL library related error",
-        Some(Memory) => "Cannot allocate more memory",
-        Some(XmlParser) => "XML parser error",
-        Some(CbInterrupted) => "Interrupted by user cb",
-        Some(Repomd) => "Error in repomd.xml",
-        Some(Value) => "Bad value (no value, unknown unit, etc.)",
-        Some(NotSet) => "Requested option/value is not set",
-        Some(File) => "File operation error",
-        Some(KeyFile) => "Key file parsing error",
-        Some(Zck) => "Zchunk error",
-        _ => "Unknown error",
+    RC_TABLE
+        .iter()
+        .find(|(c, _, _)| *c == rc)
+        .map(|&(_, _, msg)| msg)
+        .unwrap_or("Unknown error")
+}
+
+/// librepo error: code + message (the Rust-side stand-in for GError).
+#[derive(Debug, Clone)]
+pub struct LrError {
+    pub code: LrRc,
+    pub msg: String,
+}
+
+impl LrError {
+    pub fn new(code: LrRc, msg: impl Into<String>) -> Self {
+        LrError {
+            code,
+            msg: msg.into(),
+        }
     }
 }
+
+impl std::fmt::Display for LrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", strerror(self.code.code()), self.msg)
+    }
+}
+
+impl std::error::Error for LrError {}
+
+pub type LrResult<T> = Result<T, LrError>;
 
 /// GQuark static strings for the librepo error domains (one per module).
 pub mod quarks {
@@ -196,6 +186,18 @@ mod tests {
         assert_eq!(LrRc::BadChecksum.code(), 17);
         assert_eq!(LrRc::Zck.code(), 41);
         assert_eq!(LrRc::UnknownError.code(), 42);
+    }
+
+    #[test]
+    fn table_matches_enum() {
+        for (code, rc, _) in RC_TABLE {
+            assert_eq!(rc.code(), *code, "table entry for {}", code);
+        }
+        for code in 0..=41 {
+            assert!(LrRc::from_code(code).is_some(), "missing code {}", code);
+        }
+        assert!(LrRc::from_code(42).is_none());
+        assert_eq!(strerror(42), "Unknown error");
     }
 
     #[test]

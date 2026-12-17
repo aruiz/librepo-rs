@@ -10,7 +10,8 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::os::unix::io::FromRawFd;
 
-use librepo_core::checksum::{ChecksumCtx, ChecksumType, LrError};
+use librepo_core::checksum::{ChecksumCtx, ChecksumType};
+use librepo_core::rcodes::LrError;
 use librepo_core::rcodes::LrRc;
 
 use crate::error::{guard_bool, chunk_insert, cstr, cstr_opt, guard, static_cstr, strdup_rust};
@@ -24,11 +25,9 @@ use crate::targets::{LrDownloadTargetChecksum, LrMetalinkHash};
 #[no_mangle]
 pub extern "C" fn lr_global_init() {
     librepo_core::curl::global_init();
-    unsafe {
-        crate::LIBREPO_INIT.call_once(|| {
-            // quark pre-registration happens lazily anyway
-        });
-    }
+    crate::LIBREPO_INIT.call_once(|| {
+        // quark pre-registration happens lazily anyway
+    });
 }
 
 #[no_mangle]

@@ -10,11 +10,11 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
-use std::os::unix::io::AsRawFd as _;
 use std::rc::Rc;
 
-use librepo_core::checksum::{ChecksumType, LrError};
-use librepo_core::downloader::{self, CbReturn, Target as CoreTarget, TargetSpec, TransferStatus};
+use librepo_core::checksum::ChecksumType;
+use librepo_core::rcodes::LrError;
+use librepo_core::downloader::{CbReturn, Target as CoreTarget, TargetSpec, TransferStatus};
 use librepo_core::rcodes::{self, LrRc};
 
 use crate::error::{chunk_insert, chunk_insert_opt, cstr, cstr_opt, guard, guard_bool};
@@ -175,7 +175,7 @@ fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTar
         let cbdata = t.cbdata;
         let progresscb = progress_cb_fn.map(|f| {
             Box::new(move |total: f64, now: f64| -> CbReturn {
-                CbReturn::from_int(unsafe { f(cbdata, total, now) })
+                CbReturn::from_int(f(cbdata, total, now))
             }) as Box<dyn FnMut(f64, f64) -> CbReturn + 'a>
         });
 
@@ -184,7 +184,7 @@ fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTar
         let endcb = end_cb_fn.map(|f| {
             Box::new(move |status: TransferStatus, msg: Option<&str>| -> CbReturn {
                 let c_msg = msg.map(|m| crate::error::static_cstr(m) as *const c_char);
-                let rc = unsafe { f(cbdata2, status as c_int, c_msg.unwrap_or(std::ptr::null())) };
+                let rc = f(cbdata2, status as c_int, c_msg.unwrap_or(std::ptr::null()));
                 CbReturn::from_int(rc)
             }) as Box<dyn FnMut(TransferStatus, Option<&str>) -> CbReturn + 'a>
         });
@@ -195,7 +195,7 @@ fn build_core_target<'a>(ct: *mut LrDownloadTarget, cbbox: &'a CbBox) -> CoreTar
             Box::new(move |msg: &str, url: &str| -> CbReturn {
                 let c_msg = crate::error::static_cstr(msg) as *const c_char;
                 let c_url = crate::error::static_cstr(url) as *const c_char;
-                CbReturn::from_int(unsafe { f(cbdata3, c_msg, c_url) })
+                CbReturn::from_int(f(cbdata3, c_msg, c_url))
             }) as Box<dyn FnMut(&str, &str) -> CbReturn + 'a>
         });
 
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn lr_download_single_cb(
         let idx = i;
         if cb.is_some() {
             core.spec.progresscb = Some(Box::new(move |total: f64, now: f64| -> CbReturn {
-                let mut s = sh.borrow_mut();
+                let s = sh.borrow_mut();
                 let mut slot = s.slots[idx].borrow_mut();
                 let (prev_total, prev_now) = *slot;
                 if total != prev_total || now < prev_now {
@@ -430,7 +430,7 @@ pub unsafe extern "C" fn lr_download_single_cb(
                     .fold((0.0, 0.0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
                 let totalsize = sum_total.max(sum_now);
                 if let Some(f) = s.user_cb {
-                    return CbReturn::from_int(unsafe { f(std::ptr::null_mut(), totalsize, sum_now) });
+                    return CbReturn::from_int(f(std::ptr::null_mut(), totalsize, sum_now));
                 }
                 CbReturn::Ok
             }));
@@ -442,7 +442,7 @@ pub unsafe extern "C" fn lr_download_single_cb(
                 if let Some(f) = s.user_mfcb {
                     let c_msg = crate::error::static_cstr(msg) as *const c_char;
                     let c_url = crate::error::static_cstr(url) as *const c_char;
-                    return CbReturn::from_int(unsafe { f(std::ptr::null_mut(), c_msg, c_url) });
+                    return CbReturn::from_int(f(std::ptr::null_mut(), c_msg, c_url));
                 }
                 CbReturn::Ok
             }));
@@ -750,26 +750,26 @@ pub unsafe extern "C" fn lr_download_packages(
                 let cbdata = p.cbdata;
                 if let Some(f) = p.progresscb {
                     spec.progresscb = Some(Box::new(move |t, n| {
-                        CbReturn::from_int(unsafe { f(cbdata, t, n) })
+                        CbReturn::from_int(f(cbdata, t, n))
                     }));
                 }
                 if let Some(f) = p.endcb {
                     spec.endcb = Some(Box::new(move |status, msg| {
                         let c_msg = msg.map(|m| crate::error::static_cstr(m) as *const c_char);
-                        CbReturn::from_int(unsafe {
+                        CbReturn::from_int(
                             f(cbdata, status as c_int, c_msg.unwrap_or(std::ptr::null()))
-                        })
+                        )
                     }));
                 }
                 if let Some(f) = p.mirrorfailurecb {
                     spec.mirrorfailurecb = Some(Box::new(move |msg, url| {
-                        CbReturn::from_int(unsafe {
+                        CbReturn::from_int(
                             f(
                                 cbdata,
                                 crate::error::static_cstr(msg) as *const c_char,
                                 crate::error::static_cstr(url) as *const c_char,
                             )
-                        })
+                        )
                     }));
                 }
                 let handle = if p.handle.is_null() {

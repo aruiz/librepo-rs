@@ -12,11 +12,9 @@
 //! key import and key listing/export.
 
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
+use crate::rcodes::{LrError, LrResult, LrRc};
 
 /// Rust side of `LrGpgSubkey`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,10 +147,21 @@ fn read_all_fd(mut fd: std::fs::File) -> LrResult<Vec<u8>> {
 /// backend: missing key vs expired key/signature vs bad signature vs
 /// operational error.
 fn check_signature_impl(sig: &[u8], data: &[u8], home_dir: Option<&str>) -> LrResult<()> {
-    let dir = tempfile::tempdir()
-        .map_err(|e| LrError::new(LrRc::GpgError, format!("tmpdir: {}", e)))?;
-    let sig_path = dir.path().join("sig");
-    let data_path = dir.path().join("data");
+    let dir = crate::util::gettmpdir()
+        .ok_or_else(|| LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir"))?;
+    let result = check_signature_in(&dir, sig, data, home_dir);
+    crate::util::remove_dir(dir.to_str().unwrap_or_default());
+    result
+}
+
+fn check_signature_in(
+    dir: &std::path::Path,
+    sig: &[u8],
+    data: &[u8],
+    home_dir: Option<&str>,
+) -> LrResult<()> {
+    let sig_path = dir.join("sig");
+    let data_path = dir.join("data");
     std::fs::write(&sig_path, sig)
         .map_err(|e| LrError::new(LrRc::Io, format!("write sig: {}", e)))?;
     std::fs::write(&data_path, data)
@@ -361,13 +370,6 @@ fn export_key(fingerprint: &str, home_dir: Option<&str>) -> LrResult<Option<Stri
         return Ok(None);
     }
     Ok(Some(out))
-}
-
-/// Unused fd helper placeholder to keep imports tidy when compiled by
-/// older rustc versions with unused-import warnings.
-#[allow(dead_code)]
-fn fd_of(f: &std::fs::File) -> i32 {
-    f.as_raw_fd()
 }
 
 #[cfg(test)]

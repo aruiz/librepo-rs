@@ -12,16 +12,13 @@
 //! mirror lists by measured latency with a small random shuffle among
 //! near-best mirrors for load spreading.
 
-use std::collections::HashMap;
-use std::io::Read;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::checksum::{LrError, LrResult};
 use crate::curl::*;
 use crate::handle::Handle;
 use crate::lrmirrorlist::InternalMirror;
-use crate::rcodes::LrRc;
+use crate::rcodes::{LrError, LrResult, LrRc};
 use crate::repoconf::KeyFile;
 use crate::util::url_without_path;
 
@@ -64,11 +61,6 @@ pub struct FastestMirror {
     pub cached: bool,
 }
 
-struct CacheEntry {
-    ts: i64,
-    connectime: f64,
-}
-
 // -- cache load ---------------------------------------------------------------
 
 fn cache_load(path: Option<&str>, cb: &mut Option<&mut FmCb>) -> KeyFile {
@@ -76,7 +68,7 @@ fn cache_load(path: Option<&str>, cb: &mut Option<&mut FmCb>) -> KeyFile {
         Some(p) => p,
         None => return KeyFile::default(),
     };
-    let mut emit_status = |msg: &str, cb: &mut Option<&mut FmCb>| {
+    let emit_status = |msg: &str, cb: &mut Option<&mut FmCb>| {
         if let Some(cb) = cb.as_mut() {
             cb(FmStage::CacheLoadingStatus, FmStageData::Str(msg));
         }
@@ -133,9 +125,6 @@ fn probe_mirrors(
     urls: &[Rc<String>],
     budget: Duration,
 ) -> LrResult<Vec<f64>> {
-    use std::os::unix::io::RawFd;
-    let _ = RawFd::from(0);
-
     let multi = unsafe { curl_multi_init() };
     if multi.is_null() {
         return Err(LrError::new(LrRc::CurlM, "curl_multi_init() error"));
@@ -273,7 +262,7 @@ pub fn fastestmirror_detailed(
             cb(FmStage::CacheLoading, FmStageData::Str(p));
         }
     }
-    let mut kf = cache_load(cache_path.as_deref(), &mut cb.as_deref_mut());
+    let kf = cache_load(cache_path.as_deref(), &mut cb.as_deref_mut());
     if let Some(cb) = cb.as_mut() {
         cb(FmStage::CacheLoadingStatus, FmStageData::None);
     }
@@ -360,7 +349,7 @@ pub fn fastestmirror(
     list: &[String],
     cb: Option<&mut FmCb>,
 ) -> LrResult<Vec<FastestMirror>> {
-    let mut sorted = fastestmirror_detailed(handle, list, cb)?;
+    let sorted = fastestmirror_detailed(handle, list, cb)?;
 
     // Update cache with freshly probed times
     if let Some(h) = handle {
@@ -407,14 +396,14 @@ pub fn fastestmirror(
 }
 
 fn prune_cache(kf: &mut KeyFile, now: i64, max_age: i64) {
-    let groups = kf.group_names_pub();
+    let groups = kf.group_names();
     for g in groups {
         if g.starts_with(":_") {
             continue;
         }
         let ts = kf.get_integer(&g, "ts").unwrap_or(0);
         if ts < now - max_age {
-            kf.remove_group_pub(&g);
+            kf.remove_group(&g);
         }
     }
 }
@@ -461,13 +450,4 @@ pub fn sort_internal_mirrorlist(handle: &mut Handle, cb: Option<&mut FmCb>) -> L
     result.extend(remaining);
     handle.internal_mirrorlist = result;
     Ok(())
-}
-
-// Convenience: read whole fd (unused, keeps Read import purposeful).
-#[allow(dead_code)]
-fn read_fd(fd: std::fs::File) -> std::io::Result<Vec<u8>> {
-    let mut f = fd;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
-    Ok(buf)
 }

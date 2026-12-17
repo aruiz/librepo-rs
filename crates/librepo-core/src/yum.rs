@@ -13,16 +13,17 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::{AsRawFd as _, RawFd};
 use std::rc::Rc;
 
-use crate::checksum::{checksum_fd_compare, ChecksumType, LrError, LrResult};
-use crate::downloader::{self, CbReturn, Target as DlTarget, TargetSpec};
+use crate::checksum::{checksum_fd_compare, ChecksumType};
+use crate::rcodes::{LrError, LrResult, LrRc};
+use crate::downloader::{self, Target as DlTarget, TargetSpec};
 use crate::fastestmirror;
 use crate::handle::{Handle, LR_CHECK_CHECKSUM, LR_CHECK_GPG};
 use crate::lrmirrorlist::{append_lrmirrorlist, append_metalink, append_mirrorlist, append_url, InternalMirror};
 use crate::metalink::{self, Metalink, MetalinkUrl};
 use crate::mirrorlist;
 use crate::repomd::{RepoMd, RepoMdRecord};
-use crate::rcodes::LrRc;
-use crate::url_substitution::{LrVar, url_substitute};
+
+use crate::url_substitution::LrVar;
 use crate::util::{pathconcat, prepend_url_protocol};
 
 /// `LrYumRepoPath`
@@ -73,36 +74,6 @@ pub struct ResultObj {
     pub destdir: Option<String>,
     pub repo: Option<YumRepo>,
     pub repomd: Option<RepoMd>,
-}
-
-impl ResultObj {
-    /// Mtime-based age in seconds.
-    pub fn repomd_age(&self) -> f64 {
-        let path = self
-            .repo
-            .as_ref()
-            .and_then(|r| r.repomd.clone())
-            .or_else(|| self.destdir.clone().map(|d| pathconcat(&[&d, "repodata/repomd.xml"])));
-        let path = match path {
-            Some(p) => p,
-            None => return -1.0,
-        };
-        match std::fs::metadata(&path) {
-            Ok(meta) => {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64() - mtime)
-                    .unwrap_or(-1.0)
-            }
-            Err(_) => -1.0,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -199,16 +170,17 @@ pub fn download_url_retry(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd)
     Err(last_err.unwrap_or_else(|| LrError::new(LrRc::UnknownError, "download failed")))
 }
 
-/// Store the mirrorlist in the destination.
-pub fn store_mirrorlist_files(handle: &Handle, repo: &mut YumRepo) -> LrResult<()> {
-    if handle.mirrorlist_fd < 0 {
-        return Ok(());
+/// Copy the prepared fd into `<destdir>/<filename>` and return the
+/// destination.  `label` is used in error messages only.
+fn store_fd_content(handle: &Handle, fd: RawFd, filename: &str, label: &str) -> LrResult<Option<String>> {
+    if fd < 0 {
+        return Ok(None);
     }
     let destdir = match &handle.destdir {
         Some(d) => d,
-        None => return Ok(()),
+        None => return Ok(None),
     };
-    let dest = pathconcat(&[destdir, "mirrorlist"]);
+    let dest = pathconcat(&[destdir, filename]);
     let out = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -217,57 +189,34 @@ pub fn store_mirrorlist_files(handle: &Handle, repo: &mut YumRepo) -> LrResult<(
         .mode(0o666)
         .open(&dest)
         .map_err(|e| LrError::new(LrRc::Io, format!("Cannot create {}: {}", dest, e)))?;
-    let rc = crate::util::copy_content(handle.mirrorlist_fd, out.as_raw_fd());
-    if rc != 0 {
+    if crate::util::copy_content(fd, out.as_raw_fd()) != 0 {
         return Err(LrError::new(
             LrRc::Io,
-            format!("Cannot copy content of mirrorlist file to {}", dest),
+            format!("Cannot copy content of {} file to {}", label, dest),
         ));
     }
-    repo.mirrorlist = Some(dest);
+    Ok(Some(dest))
+}
+
+/// Store the mirrorlist in the destination.
+pub fn store_mirrorlist_files(handle: &Handle, repo: &mut YumRepo) -> LrResult<()> {
+    repo.mirrorlist = store_fd_content(handle, handle.mirrorlist_fd, "mirrorlist", "mirrorlist")?;
     Ok(())
 }
 
 /// Store the metalink in the destination.
 pub fn copy_metalink_content(handle: &Handle, repo: &mut YumRepo) -> LrResult<()> {
-    if handle.metalink_fd < 0 {
-        return Ok(());
-    }
-    let destdir = match &handle.destdir {
-        Some(d) => d,
-        None => return Ok(()),
-    };
-    let dest = pathconcat(&[destdir, "metalink.xml"]);
-    let out = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o666)
-        .open(&dest)
-        .map_err(|e| LrError::new(LrRc::Io, format!("Cannot create {}: {}", dest, e)))?;
-    let rc = crate::util::copy_content(handle.metalink_fd, out.as_raw_fd());
-    if rc != 0 {
-        return Err(LrError::new(
-            LrRc::Io,
-            format!("Cannot copy content of metalink file to {}", dest),
-        ));
-    }
-    repo.metalink = Some(dest);
+    repo.metalink = store_fd_content(handle, handle.metalink_fd, "metalink.xml", "metalink")?;
     Ok(())
 }
 
 /// Metalink hashes + all alternates' hashes, strongest first.
 pub fn get_best_checksum(metalink: &Metalink) -> Vec<(ChecksumType, String)> {
     let mut all: Vec<(ChecksumType, String)> = Vec::new();
-    let mut push_hashes = |hashes: &[metalink::MetalinkHash],
-                           all: &mut Vec<(ChecksumType, String)>| {
-        for h in hashes {
-            let t = ChecksumType::from_name(&h.type_);
-            if t == ChecksumType::Unknown {
-                continue;
-            }
-            all.push((t, h.value.clone()));
+    let push_hashes = |hashes: &[metalink::MetalinkHash],
+                       all: &mut Vec<(ChecksumType, String)>| {
+        for h in crate::util::known_checksums(hashes) {
+            all.push((h.0, h.1.to_string()));
         }
     };
     push_hashes(&metalink.hashes, &mut all);
@@ -282,30 +231,24 @@ pub fn get_best_checksum(metalink: &Metalink) -> Vec<(ChecksumType, String)> {
 // Internal mirrorlist preparation
 // ---------------------------------------------------------------------------
 
+/// Strip `file://`/`file:` prefix; other URLs are returned unchanged
+/// (remote URLs stay remote: `local_path_of_url` errors on them).
 fn strip_local_prefix(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("file://") {
-        return rest.to_string();
-    }
-    if let Some(rest) = url.strip_prefix("file:") {
-        return rest.to_string();
-    }
-    if !url.contains("://") {
-        return url.to_string();
-    }
-    url.to_string()
+    local_path_of_url(url).unwrap_or_else(|_| url.to_string())
 }
 
 /// Host part of a URL (simple scheme split; file: has no host).
+/// Built on `util::url_without_path` plus port/query stripping.
 pub fn host_of(url: &str) -> Option<String> {
-    if url.starts_with("file:") {
+    let base = crate::util::url_without_path(url)?;
+    if base.starts_with("file:") {
         return None;
     }
-    let after = match url.find("://") {
-        Some(i) => &url[i + 3..],
-        None => url,
-    };
-    let host_end = after.find(['/', ':', '?']).unwrap_or(after.len());
-    let host = &after[..host_end];
+    let after = base
+        .rsplit_once("://")
+        .map(|(_, host)| host)
+        .unwrap_or(base.as_str());
+    let host = after.split([':', '?']).next().unwrap_or(after);
     if host.is_empty() {
         None
     } else {
@@ -642,15 +585,10 @@ pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrRes
             }
             h.destdir = result.destdir.clone();
         } else if h.destdir.is_none() && !h.local {
-            let tmpl = b"librepo-XXXXXX\0";
-            let mut buf = tmpl.to_vec();
-            unsafe {
-                if libc::mkdtemp(buf.as_mut_ptr() as *mut libc::c_char).is_null() {
-                    return Err(LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir"));
-                }
-            }
-            let dir = String::from_utf8_lossy(&buf[..buf.len() - 1]).into_owned();
-            h.destdir = Some(dir);
+            let dir = crate::util::gettmpdir().ok_or_else(|| {
+                LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir")
+            })?;
+            h.destdir = dir.to_str().map(|s| s.to_string());
         }
     }
 
@@ -795,7 +733,6 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
 
     // Checksums of located records
     if checksum_enabled {
-        let h = handle_rc.borrow();
         let repomd = result.repomd.as_ref().unwrap();
         let repo0 = result.repo.as_ref().unwrap();
         for record in &repomd.records {
@@ -837,7 +774,7 @@ fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
 /// Download a repository.
 fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResult<()> {
     {
-        let mut h = handle_rc.borrow_mut();
+        let h = handle_rc.borrow();
         prepare_repodata_dir(&h)?;
     }
 
@@ -851,7 +788,7 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
     };
 
     {
-        let mut h = handle_rc.borrow_mut();
+        let h = handle_rc.borrow();
         let repo = result.repo.as_mut().unwrap();
         result.destdir = h.destdir.clone();
         repo.destdir = h.destdir.clone();
@@ -977,7 +914,7 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
         result.repomd = Some(repomd);
     }
     {
-        let mut h = handle_rc.borrow_mut();
+        let h = handle_rc.borrow();
         let repo = result.repo.as_mut().unwrap();
         repo.repomd = Some(repomd_path);
         repo.url = h

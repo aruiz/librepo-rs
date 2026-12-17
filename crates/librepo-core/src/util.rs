@@ -10,7 +10,7 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::RawFd;
 
-use crate::checksum::{ChecksumType, LrResult};
+use crate::checksum::ChecksumType;
 use crate::metalink::MetalinkHash;
 
 /// Implements `lr_pathconcat`.
@@ -251,24 +251,31 @@ pub fn get_recursive_files(path: &str, extension: &str) -> Vec<String> {
     out
 }
 
+/// All (checksum type, value) pairs from `hashes` whose type librepo can
+/// compute; unknown types are skipped.
+pub fn known_checksums<'a>(
+    hashes: &'a [MetalinkHash],
+) -> impl IntoIterator<Item = (ChecksumType, &'a str)> + 'a {
+    hashes.iter().filter_map(|h| {
+        let t = ChecksumType::from_name(&h.type_);
+        (t != ChecksumType::Unknown).then_some((t, h.value.as_str()))
+    })
+}
+
 /// From a list of metalink hashes select the strongest checksum type
-/// librepo can compute; return (type, value).
+/// librepo can compute; return (type, value).  Ties keep the first
+/// occurrence.
 pub fn best_checksum<'a>(list: impl IntoIterator<Item = &'a MetalinkHash>) -> Option<(ChecksumType, &'a str)> {
     let mut best: Option<(ChecksumType, &str)> = None;
-    for h in list {
-        let t = ChecksumType::from_name(&h.type_);
-        if t == ChecksumType::Unknown {
-            continue;
-        }
-        let better = match &best {
-            None => true,
-            Some((bt, _)) => t.code() > bt.code(),
-        };
-        if better {
-            best = Some((t, &h.value));
+    for (t, v) in list
+        .into_iter()
+        .flat_map(|h| known_checksums(std::slice::from_ref(h)))
+    {
+        if best.map_or(true, |(bt, _)| t.code() > bt.code()) {
+            best = Some((t, v));
         }
     }
-    best.map(|(t, v)| (t, v))
+    best
 }
 
 #[cfg(test)]

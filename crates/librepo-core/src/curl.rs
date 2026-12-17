@@ -15,7 +15,7 @@
 //! Option/code values below are frozen libcurl ABI; they were extracted
 //! from curl 8.21 headers.
 
-#![allow(non_upper_case_globals, dead_code)]
+#![allow(non_upper_case_globals, non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 
@@ -69,7 +69,6 @@ pub type CURLcode = c_int;
 pub type CURLMcode = c_int;
 pub type CURLoption = c_uint;
 pub type CURLINFO = c_uint;
-pub type curl_off_t = i64;
 
 // ---------------------------------------------------------------------------
 // Constants (frozen ABI, extracted from curl 8.21 headers)
@@ -128,9 +127,6 @@ pub const CURLOPT_PROXY_SSLKEYTYPE: CURLoption = 10257;
 pub const CURLE_OK: CURLcode = 0;
 pub const CURLE_WRITE_ERROR: CURLcode = 23;
 pub const CURLE_OPERATION_TIMEDOUT: CURLcode = 28;
-pub const CURLE_RANGE_ERROR: CURLcode = 33;
-pub const CURLE_RECV_ERROR: CURLcode = 56;
-pub const CURLE_SEND_ERROR: CURLcode = 55;
 pub const CURLE_ABORTED_BY_CALLBACK: CURLcode = 42;
 pub const CURLE_BAD_FUNCTION_ARGUMENT: CURLcode = 43;
 pub const CURLE_CONV_REQD: CURLcode = 76;
@@ -148,15 +144,7 @@ pub const CURLINFO_RESPONSE_CODE: CURLINFO = 2097154;
 pub const CURLINFO_CONNECT_TIME: CURLINFO = 3145733;
 pub const CURLINFO_NAMELOOKUP_TIME: CURLINFO = 3145732;
 pub const CURLINFO_FILETIME: CURLINFO = 2097166;
-pub const CURLINFO_TOTAL_TIME: CURLINFO = 3145731;
-pub const CURLINFO_PRIVATE: CURLINFO = 1048597;
 pub const CURLINFO_PRIMARY_IP: CURLINFO = 1048608;
-
-pub const CURLMOPT_PIPELINING: c_int = 3;
-pub const CURLMOPT_MAX_TOTAL_CONNECTIONS: c_int = 13;
-pub const CURLPIPE_NOTHING: i64 = 0;
-pub const CURLPIPE_HTTP1: i64 = 1;
-pub const CURLPIPE_MULTIPLEX: i64 = 2;
 
 pub const CURLSHOPT_SHARE: c_int = 1;
 pub const CURLSHOPT_LOCKFUNC: c_int = 3;
@@ -168,7 +156,6 @@ pub const CURL_LOCK_DATA_DNS: c_int = 3;
 pub const CURL_LOCK_DATA_SSL_SESSION: c_int = 4;
 pub const CURL_LOCK_DATA_CONNECT: c_int = 5;
 
-pub const CURLMSG_NONE: c_int = 0;
 pub const CURLMSG_DONE: c_int = 1;
 
 pub const CURLM_CALL_MULTI_PERFORM: CURLMcode = -1;
@@ -176,7 +163,6 @@ pub const CURLM_OK: CURLMcode = 0;
 
 pub const CURL_GLOBAL_ALL: c_long = 3;
 
-// curl_off_t of these is i64; they arrive as c_long in options
 pub const CURLAUTH_NONE: i64 = 0;
 pub const CURLAUTH_BASIC: i64 = 1;
 pub const CURLAUTH_DIGEST: i64 = 2;
@@ -194,10 +180,6 @@ pub const CURLPROXY_SOCKS5: c_long = 5;
 pub const CURLPROXY_SOCKS4A: c_long = 6;
 pub const CURLPROXY_SOCKS5_HOSTNAME: c_long = 7;
 
-pub const CURL_IPRESOLVE_WHATEVER: c_long = 0;
-pub const CURL_IPRESOLVE_V4: c_long = 1;
-pub const CURL_IPRESOLVE_V6: c_long = 2;
-
 /// One-time initialization; refcounted inside libcurl.
 pub fn global_init() {
     unsafe {
@@ -214,7 +196,6 @@ extern "C" {
     pub fn curl_global_init(flags: c_int) -> CURLcode;
     pub fn curl_easy_init() -> *mut CURL;
     pub fn curl_easy_duphandle(curl: *mut CURL) -> *mut CURL;
-    pub fn curl_easy_reset(curl: *mut CURL);
     pub fn curl_easy_cleanup(curl: *mut CURL);
     pub fn curl_easy_setopt(curl: *mut CURL, option: CURLoption, ...) -> CURLcode;
     pub fn curl_easy_getinfo(curl: *mut CURL, info: CURLINFO, ...) -> CURLcode;
@@ -343,13 +324,6 @@ fn version_info_num() -> i64 {
     let minor: i64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     (major << 16) | (minor << 8)
 }
-
-// ---------------------------------------------------------------------------
-// Trampoline callback types (raw)
-// ---------------------------------------------------------------------------
-
-pub type WriteFn = unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> usize;
-pub type XferInfoFn = unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> c_int;
 
 #[cfg(test)]
 mod tests {

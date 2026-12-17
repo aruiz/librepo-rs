@@ -11,12 +11,12 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void};
 use std::rc::Rc;
 
-use librepo_core::checksum::LrError;
+use librepo_core::rcodes::LrError;
 use librepo_core::handle::{CbReturn, Handle, OptValue};
 use librepo_core::rcodes::{self, LrRc};
 use librepo_core::yum;
 
-use crate::error::{guard_bool, cstr, cstr_opt, guard, strv_to_vec, vec_to_strv};
+use crate::error::{guard_bool, cstr, cstr_opt, strv_to_vec, vec_to_strv};
 use crate::glib_ffi::{self, GError, GSList};
 use crate::targets::{LrHandle, LrProgressCb, LrYumRepo, LrYumRepoMd, LrYumRepoPath};
 
@@ -371,14 +371,11 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_long(
         23 => {                                        // LRI_SSLVERIFYHOST (2 -> 1)
             if h.sslverifyhost != 0 { 1 } else { 0 }
         }
-        24 => h.ipresolve,                             // LRI_IPRESOLVE
         25 => h.allowed_mirror_failures,               // LRI_ALLOWEDMIRRORFAILURES
         26 => h.adaptivemirrorsorting,                 // LRI_ADAPTIVEMIRRORSORTING
         30 => h.offline as i64,                        // LRI_OFFLINE
         34 => h.lowspeedtime,                          // LRI_LOWSPEEDTIME
         35 => h.lowspeedlimit,                         // LRI_LOWSPEEDLIMIT
-        36 => h.httpauthmethods,                       // LRI_HTTPAUTHMETHODS
-        37 => h.proxyauthmethods,                      // LRI_PROXYAUTHMETHODS
         38 => h.ftpuseepsv as i64,                     // LRI_FTPUSEEPSV
         41 => h.sslverifystatus,                       // LRI_SSLVERIFYSTATUS
         42 => h.proxy_sslverifypeer,                   // LRI_PROXY_SSLVERIFYPEER

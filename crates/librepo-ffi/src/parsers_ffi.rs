@@ -14,8 +14,8 @@ use std::os::unix::io::FromRawFd;
 use librepo_core::metalink::MetalinkHash;
 use librepo_core::rcodes::LrRc;
 
-use crate::error::{guard_bool, cstr, cstr_opt, chunk_insert, chunk_insert_opt, guard, slist_push_str, static_cstr, strdup_rust};
-use crate::glib_ffi::{self, GError, GStringChunk, GSList};
+use crate::error::{guard_bool, cstr, cstr_opt, chunk_insert, chunk_insert_opt, guard, slist_push_str, strdup_rust};
+use crate::glib_ffi::{self, GError, GSList};
 use crate::targets::{
     LrMetalink, LrMetalinkAlternate, LrMetalinkHash, LrMetalinkUrl, LrMirrorlist, LrVar,
     LrYumDistroTag, LrYumRepoMd, LrYumRepoMdRecord,
@@ -142,10 +142,10 @@ pub unsafe extern "C" fn lr_mirrorlist_parse_file(
         let ml = unsafe {
             mirrorlist
                 .as_mut()
-                .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::BadFuncArg, "No mirrorlist specified"))?
+                .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::BadFuncArg, "No mirrorlist specified"))?
         };
         let file = unsafe { file_from_fd(fd) }
-            .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::Io, "Bad file descriptor"))?;
+            .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::Io, "Bad file descriptor"))?;
         let parsed = librepo_core::mirrorlist::parse_file(file)?;
         // Replace the URL list
         unsafe {
@@ -221,18 +221,18 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
         let ml = unsafe {
             metalink
                 .as_mut()
-                .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::BadFuncArg, "No metalink specified"))?
+                .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::BadFuncArg, "No metalink specified"))?
         };
         let file = unsafe { file_from_fd(fd) }
-            .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::Io, "Bad file descriptor"))?;
+            .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::Io, "Bad file descriptor"))?;
         let filename_s = cstr(filename);
 
-        let mut warn_rc: Option<librepo_core::checksum::LrError> = None;
-        let mut cb_holder = warningcb;
-        let mut data_holder = warningcb_data;
+        let mut warn_rc: Option<librepo_core::rcodes::LrError> = None;
+        let cb_holder = warningcb;
+        let data_holder = warningcb_data;
         let mut wcb = |t: librepo_core::xmlparser::WarningType,
                        msg: String|
-         -> librepo_core::checksum::LrResult<()> {
+         -> librepo_core::rcodes::LrResult<()> {
             match cb_holder {
                 Some(f) => {
                     let c_msg = std::ffi::CString::new(msg.clone()).unwrap_or_default();
@@ -244,7 +244,7 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
                         } else {
                             msg
                         };
-                        warn_rc = Some(librepo_core::checksum::LrError::new(
+                        warn_rc = Some(librepo_core::rcodes::LrError::new(
                             LrRc::CbInterrupted,
                             format!("Parsing interrupted: {}", msg),
                         ));
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn lr_metalink_parse_file(
                                 glib_ffi::g_error_free(gerr);
                             }
                         }
-                        return Err(librepo_core::checksum::LrError::new(
+                        return Err(librepo_core::rcodes::LrError::new(
                             LrRc::CbInterrupted,
                             "Parsing interrupted",
                         ));
@@ -368,12 +368,6 @@ unsafe fn free_metalink_content(ml: *mut LrMetalink) {
     }
 }
 
-unsafe extern "C" fn free_boxed_node(p: *mut c_void) {
-    unsafe {
-        glib_ffi::g_free(p);
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn lr_metalink_free(metalink: *mut LrMetalink) {
     if metalink.is_null() {
@@ -417,24 +411,24 @@ pub unsafe extern "C" fn lr_yum_repomd_parse_file(
         let rm = unsafe {
             repomd
                 .as_mut()
-                .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::BadFuncArg, "No repomd specified"))?
+                .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::BadFuncArg, "No repomd specified"))?
         };
         let file = unsafe { file_from_fd(fd) }
-            .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::Io, "Bad file descriptor"))?;
+            .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::Io, "Bad file descriptor"))?;
 
-        let mut warn_rc: Option<librepo_core::checksum::LrError> = None;
-        let mut cb_holder = warningcb;
-        let mut data_holder = warningcb_data;
+        let mut warn_rc: Option<librepo_core::rcodes::LrError> = None;
+        let cb_holder = warningcb;
+        let data_holder = warningcb_data;
         let mut wcb = |t: librepo_core::xmlparser::WarningType,
                        msg: String|
-         -> librepo_core::checksum::LrResult<()> {
+         -> librepo_core::rcodes::LrResult<()> {
             match cb_holder {
                 Some(f) => {
                     let c_msg = std::ffi::CString::new(msg.clone()).unwrap_or_default();
                     let mut gerr: *mut GError = std::ptr::null_mut();
                     let rc = unsafe { f(t as c_int, c_msg.as_ptr() as *mut c_char, data_holder, &mut gerr) };
                     if rc != 0 {
-                        warn_rc = Some(librepo_core::checksum::LrError::new(
+                        warn_rc = Some(librepo_core::rcodes::LrError::new(
                             LrRc::CbInterrupted,
                             "Parsing interrupted",
                         ));
@@ -443,7 +437,7 @@ pub unsafe extern "C" fn lr_yum_repomd_parse_file(
                                 glib_ffi::g_error_free(gerr);
                             }
                         }
-                        return Err(librepo_core::checksum::LrError::new(
+                        return Err(librepo_core::rcodes::LrError::new(
                             LrRc::CbInterrupted,
                             "Parsing interrupted",
                         ));
@@ -603,7 +597,7 @@ pub unsafe extern "C" fn lr_yum_repomd_get_highest_timestamp(
         let rm = unsafe {
             repomd
                 .as_ref()
-                .ok_or_else(|| librepo_core::checksum::LrError::new(LrRc::BadFuncArg, "No repomd specified"))?
+                .ok_or_else(|| librepo_core::rcodes::LrError::new(LrRc::BadFuncArg, "No repomd specified"))?
         };
         let mut max_ts: i64 = -1;
         let mut count = 0;
@@ -619,7 +613,7 @@ pub unsafe extern "C" fn lr_yum_repomd_get_highest_timestamp(
             }
         }
         if count == 0 {
-            return Err(librepo_core::checksum::LrError::new(
+            return Err(librepo_core::rcodes::LrError::new(
                 LrRc::Repomd,
                 "repomd.xml has no records",
             ));

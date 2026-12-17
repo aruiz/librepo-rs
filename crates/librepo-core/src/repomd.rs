@@ -7,12 +7,12 @@
 
 //! repomd.xml parser.
 
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::events::BytesStart;
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
-use crate::xmlparser::{strtoll_base0, warn, WarningCb, WarningType};
+use crate::rcodes::{LrError, LrResult, LrRc};
+use crate::xmlparser::{
+    attr, parse_int_content, parse_xml, read_input, warn, WarningCb, WarningType, XmlDocState,
+};
 
 /// `LrYumDistroTag`
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -79,7 +79,6 @@ enum ContentTarget {
     RepoTag,
     ContentTag,
     DistroTag,
-    Location, // attributes only; no content
     Checksum,
     OpenChecksum,
     HeaderChecksum,
@@ -91,16 +90,16 @@ enum ContentTarget {
 }
 
 struct State {
-    depth: usize,
+    /// The repomd being built (taken by `parse_file` on success).
+    repomd: RepoMd,
     stack: Vec<String>,
+    depth: usize,
     saw_repomd: bool,
     ignore_depth: usize,
     in_data: bool,
     record: RepoMdRecord,
     content: ContentTarget,
     content_buf: String,
-    /// Whether the pending checksum element had a type attribute.
-    checksum_has_type: bool,
 }
 
 impl State {
@@ -109,28 +108,29 @@ impl State {
     }
 }
 
-fn line_of(input: &str, pos: usize) -> usize {
-    input.as_bytes()[..pos.min(input.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
-}
-
-fn parse_error(input: &str, pos: usize, detail: &str) -> LrError {
-    LrError::new(
-        LrRc::XmlParser,
-        format!("Parse error at line: {} ({})", line_of(input, pos), detail),
-    )
-}
-
-fn attr(e: &BytesStart, name: &str) -> Option<String> {
-    e.attributes().find_map(|a| match a {
-        Ok(a) if a.key.as_ref() == name.as_bytes() => {
-            Some(String::from_utf8_lossy(&a.value).into_owned())
+impl XmlDocState for State {
+    fn enter(&mut self, name: String) {
+        self.depth += 1;
+        self.stack.push(name);
+    }
+    fn enter_empty(&mut self, name: String) {
+        self.stack.push(name);
+    }
+    fn leave(&mut self, end: bool) {
+        self.stack.pop();
+        if end {
+            self.depth = self.depth.saturating_sub(1);
         }
-        _ => None,
-    })
+    }
+    fn wants_content(&self) -> bool {
+        self.content != ContentTarget::None && self.ignore_depth == 0
+    }
+    fn add_text(&mut self, text: &str) {
+        self.content_buf.push_str(text);
+    }
+    fn unclosed(&self) -> bool {
+        self.depth != 0 || !self.stack.is_empty()
+    }
 }
 
 /// Implements `lr_yum_repomd_parse_file`.
@@ -138,79 +138,21 @@ pub fn parse_file(
     fd: std::fs::File,
     mut warningcb: Option<&mut WarningCb>,
 ) -> LrResult<RepoMd> {
-    use std::io::Read;
-
-    let mut input = String::new();
-    {
-        let mut reader = std::io::BufReader::new(fd);
-        reader
-            .read_to_string(&mut input)
-            .map_err(|e| LrError::new(LrRc::Io, format!("Error while reading xml: {}", e)))?;
-    }
-
-    let mut repomd = RepoMd::default();
-    let mut reader = Reader::from_str(&input);
-    reader.config_mut().check_end_names = true;
+    let input = read_input(fd)?;
 
     let mut st = State {
-        depth: 0,
+        repomd: RepoMd::default(),
         stack: Vec::new(),
+        depth: 0,
         saw_repomd: false,
         ignore_depth: 0,
         in_data: false,
         record: RepoMdRecord::default(),
         content: ContentTarget::None,
         content_buf: String::new(),
-        checksum_has_type: false,
     };
 
-    loop {
-        let event = reader
-            .read_event()
-            .map_err(|e| parse_error(&input, reader.buffer_position() as usize, &e.to_string()))?;
-        match event {
-            Event::Start(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                handle_start(&mut st, &mut repomd, e, &name, &mut warningcb)?;
-                st.depth += 1;
-                st.stack.push(name);
-            }
-            Event::Empty(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                handle_start(&mut st, &mut repomd, e, &name, &mut warningcb)?;
-                st.stack.push(name.clone());
-                handle_end(&mut st, &mut repomd, &name, &mut warningcb)?;
-                st.stack.pop();
-            }
-            Event::End(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                handle_end(&mut st, &mut repomd, &name, &mut warningcb)?;
-                st.stack.pop();
-                if st.depth > 0 {
-                    st.depth -= 1;
-                }
-            }
-            Event::Text(ref t) => {
-                if st.content != ContentTarget::None && st.ignore_depth == 0 {
-                    let text = t
-                        .xml_content()
-                        .map_err(|e2| parse_error(&input, reader.buffer_position() as usize, &e2.to_string()))?;
-                    st.content_buf.push_str(&text);
-                }
-            }
-            Event::CData(ref t) => {
-                if st.content != ContentTarget::None && st.ignore_depth == 0 {
-                    st.content_buf.push_str(&String::from_utf8_lossy(t.as_ref()));
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    if st.depth != 0 || !st.stack.is_empty() {
-        return Err(parse_error(&input, input.len(), "Unexpected end of XML document"));
-    }
+    parse_xml(&input, &mut st, &mut warningcb, handle_start, handle_end)?;
 
     if !st.saw_repomd {
         return Err(LrError::new(
@@ -219,12 +161,11 @@ pub fn parse_file(
         ));
     }
 
-    Ok(repomd)
+    Ok(st.repomd)
 }
 
 fn handle_start(
     st: &mut State,
-    repomd: &mut RepoMd,
     e: &BytesStart,
     name: &str,
     warningcb: &mut Option<&mut WarningCb>,
@@ -239,7 +180,7 @@ fn handle_start(
         (1, "repomd", "revision") => st.content = ContentTarget::Revision,
         (1, "repomd", "repoid") => {
             if let Some(t) = attr(e, "type") {
-                repomd.repoid_type = Some(t);
+                st.repomd.repoid_type = Some(t);
             }
             st.content = ContentTarget::RepoId;
         }
@@ -262,22 +203,11 @@ fn handle_start(
         (2, "tags", "repo") => st.content = ContentTarget::RepoTag,
         (2, "tags", "content") => st.content = ContentTarget::ContentTag,
         (2, "tags", "distro") => {
-            if let Some(cpeid) = attr(e, "cpeid") {
-                if !cpeid.is_empty() {
-                    // Stash for the end handler.
-                    repomd.distro_tags.push(DistroTag {
-                        cpeid: Some(cpeid),
-                        tag: String::new(),
-                    });
-                } else {
-                    repomd.distro_tags.push(DistroTag {
-                        cpeid: None,
-                        tag: String::new(),
-                    });
-                }
-            } else {
-                repomd.distro_tags.push(DistroTag::default());
-            }
+            let cpeid = attr(e, "cpeid").filter(|c| !c.is_empty());
+            st.repomd.distro_tags.push(DistroTag {
+                cpeid,
+                tag: String::new(),
+            });
             st.content = ContentTarget::DistroTag;
         }
         (2, "data", "location") => {
@@ -295,47 +225,27 @@ fn handle_start(
                 st.record.location_base = Some(base);
             }
         }
-        (2, "data", "checksum") => {
-            st.checksum_has_type = false;
-            if let Some(t) = attr(e, "type") {
-                st.record.checksum_type = Some(t);
-                st.checksum_has_type = true;
-            } else {
-                warn(
-                    warningcb,
-                    WarningType::MissingAttr,
-                    "Missing attribute \"type\" of checksum element".to_string(),
-                )?;
+        (2, "data", "checksum" | "open-checksum" | "header-checksum") => {
+            let (target, type_slot) = match name {
+                "checksum" => (ContentTarget::Checksum, 0),
+                "open-checksum" => (ContentTarget::OpenChecksum, 1),
+                _ => (ContentTarget::HeaderChecksum, 2),
+            };
+            match attr(e, "type") {
+                Some(t) => match type_slot {
+                    0 => st.record.checksum_type = Some(t),
+                    1 => st.record.checksum_open_type = Some(t),
+                    _ => st.record.header_checksum_type = Some(t),
+                },
+                None => {
+                    warn(
+                        warningcb,
+                        WarningType::MissingAttr,
+                        format!("Missing attribute \"type\" of {} element", name),
+                    )?;
+                }
             }
-            st.content = ContentTarget::Checksum;
-        }
-        (2, "data", "open-checksum") => {
-            st.checksum_has_type = false;
-            if let Some(t) = attr(e, "type") {
-                st.record.checksum_open_type = Some(t);
-                st.checksum_has_type = true;
-            } else {
-                warn(
-                    warningcb,
-                    WarningType::MissingAttr,
-                    "Missing attribute \"type\" of open-checksum element".to_string(),
-                )?;
-            }
-            st.content = ContentTarget::OpenChecksum;
-        }
-        (2, "data", "header-checksum") => {
-            st.checksum_has_type = false;
-            if let Some(t) = attr(e, "type") {
-                st.record.header_checksum_type = Some(t);
-                st.checksum_has_type = true;
-            } else {
-                warn(
-                    warningcb,
-                    WarningType::MissingAttr,
-                    "Missing attribute \"type\" of header-checksum element".to_string(),
-                )?;
-            }
-            st.content = ContentTarget::HeaderChecksum;
+            st.content = target;
         }
         (2, "data", "timestamp") => st.content = ContentTarget::Timestamp,
         (2, "data", "size") => st.content = ContentTarget::Size,
@@ -356,7 +266,6 @@ fn handle_start(
 
 fn handle_end(
     st: &mut State,
-    repomd: &mut RepoMd,
     name: &str,
     warningcb: &mut Option<&mut WarningCb>,
 ) -> LrResult<()> {
@@ -375,14 +284,14 @@ fn handle_end(
                     "Missing revision value".to_string(),
                 )?;
             } else {
-                repomd.revision = Some(content);
+                st.repomd.revision = Some(content);
             }
         }
-        ContentTarget::RepoId => repomd.repoid = Some(content),
-        ContentTarget::RepoTag => repomd.repo_tags.push(content),
-        ContentTarget::ContentTag => repomd.content_tags.push(content),
+        ContentTarget::RepoId => st.repomd.repoid = Some(content),
+        ContentTarget::RepoTag => st.repomd.repo_tags.push(content),
+        ContentTarget::ContentTag => st.repomd.content_tags.push(content),
         ContentTarget::DistroTag => {
-            if let Some(d) = repomd.distro_tags.last_mut() {
+            if let Some(d) = st.repomd.distro_tags.last_mut() {
                 d.tag = content;
             }
         }
@@ -397,67 +306,28 @@ fn handle_end(
             st.record.header_checksum = Some(content);
         }
         ContentTarget::Timestamp => {
-            let (val, ok) = strtoll_base0(&content);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad timestamp value \"{}\"", content),
-                )?;
-            }
-            st.record.timestamp = val;
+            st.record.timestamp = parse_int_content(warningcb, "timestamp", &content)?;
         }
         ContentTarget::Size => {
-            let (val, ok) = strtoll_base0(&content);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad size value \"{}\"", content),
-                )?;
-            }
-            st.record.size = val;
+            st.record.size = parse_int_content(warningcb, "size", &content)?;
         }
         ContentTarget::OpenSize => {
-            let (val, ok) = strtoll_base0(&content);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad open-size value \"{}\"", content),
-                )?;
-            }
-            st.record.size_open = val;
+            st.record.size_open = parse_int_content(warningcb, "open-size", &content)?;
         }
         ContentTarget::HeaderSize => {
-            let (val, ok) = strtoll_base0(&content);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad header-size value \"{}\"", content),
-                )?;
-            }
-            st.record.size_header = val;
+            st.record.size_header = parse_int_content(warningcb, "header-size", &content)?;
         }
         ContentTarget::DbVersion => {
-            let (val, ok) = strtoll_base0(&content);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad database_version value \"{}\"", content),
-                )?;
-            }
-            st.record.db_version = val as i32;
+            st.record.db_version =
+                parse_int_content(warningcb, "database_version", &content)? as i32;
         }
-        ContentTarget::Location | ContentTarget::None => {}
+        ContentTarget::None => {}
     }
     st.content = ContentTarget::None;
     st.content_buf.clear();
 
     if st.in_data && name == "data" && st.depth == 2 {
-        repomd.records.push(std::mem::take(&mut st.record));
+        st.repomd.records.push(std::mem::take(&mut st.record));
         st.in_data = false;
     }
     Ok(())

@@ -16,13 +16,31 @@ license = "MPL-2.0"
 
 [workspace.dependencies]
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-quick-xml = { version = "0.38", features = ["serialize"] }
+quick-xml = "0.38"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
-glib = "0.21"
-gio = "0.21"
 
 [profile.release]
+# Size-optimized release build.
+#
+# - lto/codegen-units: whole-program optimization in a single codegen pass.
+# - opt-level "s": optimize for size; the download/checksum hot paths are
+#   dominated by libcurl and the RustCrypto block loops, which are not
+#   measurably affected.
+# - debug: full DWARF, so the dist build can ship symbols separately
+#   (build-aux/meson-dist.py extracts them into a companion .debug file via
+#   objcopy).  Whatever level is set here, the shipped artifacts stay
+#   stripped: cargo's `strip = true` below fully strips the cdylib,
+#   and the dist script strips librepo.so.0 itself after extracting.
+#   The level only changes the companion's size (7 MB with
+#   "line-tables-only", 11 MB with 2), not the library.
+# - panic stays "unwind" on purpose: the curl-callback trampolines
+#   (downloader.rs `catch_abort`) and the FFI guards (error.rs) catch
+#   panics so they never unwind across the C boundary; "abort" would
+#   turn those recoverable errors into process kills.
 lto = true
+codegen-units = 1
+opt-level = "s"
+debug = 2
+strip = true

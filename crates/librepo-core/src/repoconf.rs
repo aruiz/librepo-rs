@@ -14,8 +14,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
+use crate::rcodes::{LrError, LrResult, LrRc};
 
 // ---------------------------------------------------------------------------
 // KeyFile (subset of GLib GKeyFile semantics)
@@ -314,18 +313,24 @@ impl KeyFile {
         out
     }
 
-    fn group_names(&self) -> Vec<String> {
+    /// List group names in file order.
+    pub fn group_names(&self) -> Vec<String> {
         self.groups.iter().map(|g| g.name.clone()).collect()
     }
 
-    /// Public group listing (used by the fastestmirror cache pruning).
-    pub fn group_names_pub(&self) -> Vec<String> {
-        self.group_names()
+    /// Remove an entire group.
+    pub fn remove_group(&mut self, group: &str) {
+        self.groups.retain(|g| !g.name.eq_ignore_ascii_case(group));
     }
 
-    /// Remove an entire group.
-    pub fn remove_group_pub(&mut self, group: &str) {
-        self.groups.retain(|g| !g.name.eq_ignore_ascii_case(group));
+    /// Ensure a group exists (even if it has no entries yet).
+    pub fn add_group(&mut self, group: &str) {
+        if self.group_idx(group).is_none() {
+            self.groups.push(Group {
+                name: group.to_string(),
+                entries: Vec::new(),
+            });
+        }
     }
 }
 
@@ -606,12 +611,7 @@ impl RepoConfs {
             LrError::new(LrRc::KeyFile, format!("Cannot open dir {}: {}", path, e))
         })?;
         // Raw directory order (no sorting), matching g_dir_open.
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        let _ = &mut names;
-        for name in &names {
+        for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
             if name.ends_with(".repo") {
                 let full = format!("{}/{}", path.trim_end_matches('/'), name);
                 self.parse(&full)?;
@@ -630,9 +630,7 @@ impl RepoConfs {
             modified: false,
         }));
         for id in ids {
-            // Register the group
-            file.borrow_mut().kf.set_string(id, "", "");
-            file.borrow_mut().kf.remove_key(id, "");
+            file.borrow_mut().kf.add_group(id);
             self.confs.push(Box::new(RepoConf {
                 id: id.to_string(),
                 file: Rc::clone(&file),

@@ -9,14 +9,14 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
-use librepo_core::checksum::LrError;
+use librepo_core::rcodes::LrError;
 use librepo_core::rcodes;
 
 use crate::glib_ffi::{self, GError, GQuark, GSList};
 
 /// Panic guard for extern "C" entry points: panics become a FALSE/NULL
 /// return with a GError instead of unwinding across the FFI boundary.
-pub fn guard<T: Default>(err: *mut *mut GError, domain: GQuark, f: impl FnOnce() -> librepo_core::checksum::LrResult<T>) -> T {
+pub fn guard<T: Default>(err: *mut *mut GError, domain: GQuark, f: impl FnOnce() -> librepo_core::rcodes::LrResult<T>) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -41,7 +41,7 @@ pub fn guard<T: Default>(err: *mut *mut GError, domain: GQuark, f: impl FnOnce()
 pub fn guard_bool(
     err: *mut *mut GError,
     domain: GQuark,
-    f: impl FnOnce() -> librepo_core::checksum::LrResult<()>,
+    f: impl FnOnce() -> librepo_core::rcodes::LrResult<()>,
 ) -> i32 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(Ok(())) => 1,

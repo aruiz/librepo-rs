@@ -41,6 +41,7 @@ fn main() {
         .file(manifest_dir.join("shim/shim.c"))
         .include(repo_root.join("include"))
         .flag("-std=c99")
+        .flag("-Wno-cast-function-type")
         .warnings(true);
     for dir in &include_dirs {
         build.include(dir);

@@ -14,9 +14,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use md5::{Digest as _, Md5};
-use sha1::{Digest as _, Sha1};
-use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
+use md5::Md5;
+use sha1::Sha1;
+use sha2::{Sha224, Sha256, Sha384, Sha512};
 
 use crate::rcodes::LrRc;
 
@@ -89,31 +89,7 @@ impl ChecksumType {
     }
 }
 
-/// librepo error: code + message (the Rust-side stand-in for GError).
-#[derive(Debug, Clone)]
-pub struct LrError {
-    pub code: LrRc,
-    pub msg: String,
-}
-
-impl LrError {
-    pub fn new(code: LrRc, msg: impl Into<String>) -> Self {
-        LrError {
-            code,
-            msg: msg.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for LrError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", crate::rcodes::strerror(self.code.code()), self.msg)
-    }
-}
-
-impl std::error::Error for LrError {}
-
-pub type LrResult<T> = Result<T, LrError>;
+use crate::rcodes::{LrError, LrResult};
 
 /// Streaming checksum context.
 pub enum ChecksumCtx {
@@ -128,12 +104,12 @@ pub enum ChecksumCtx {
 impl ChecksumCtx {
     pub fn new(type_: ChecksumType) -> LrResult<ChecksumCtx> {
         Ok(match type_ {
-            ChecksumType::Md5 => ChecksumCtx::Md5(Md5::new()),
-            ChecksumType::Sha1 => ChecksumCtx::Sha1(Sha1::new()),
-            ChecksumType::Sha224 => ChecksumCtx::Sha224(Sha224::new()),
-            ChecksumType::Sha256 => ChecksumCtx::Sha256(Sha256::new()),
-            ChecksumType::Sha384 => ChecksumCtx::Sha384(Sha384::new()),
-            ChecksumType::Sha512 => ChecksumCtx::Sha512(Sha512::new()),
+            ChecksumType::Md5 => ChecksumCtx::Md5(Md5::default()),
+            ChecksumType::Sha1 => ChecksumCtx::Sha1(Sha1::default()),
+            ChecksumType::Sha224 => ChecksumCtx::Sha224(Sha224::default()),
+            ChecksumType::Sha256 => ChecksumCtx::Sha256(Sha256::default()),
+            ChecksumType::Sha384 => ChecksumCtx::Sha384(Sha384::default()),
+            ChecksumType::Sha512 => ChecksumCtx::Sha512(Sha512::default()),
             ChecksumType::Unknown => {
                 return Err(LrError::new(
                     LrRc::BadFuncArg,
@@ -299,7 +275,7 @@ fn fsetxattr_str(fd: i32, name: &std::ffi::CString, value: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn checksum_fd_compare_digest(
     type_: ChecksumType,
-    mut fd: std::fs::File,
+    fd: std::fs::File,
     expected: &str,
     digest: Option<&str>,
     mut caching: bool,

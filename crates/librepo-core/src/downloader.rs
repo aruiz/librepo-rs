@@ -18,12 +18,13 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::rc::Rc;
 
-use crate::checksum::{checksum_fd_compare_digest, ChecksumCtx, ChecksumType, LrError, LrResult};
+use crate::checksum::{checksum_fd_compare_digest, ChecksumCtx, ChecksumType};
+use crate::rcodes::{LrError, LrResult, LrRc};
 use crate::curl::*;
 pub use crate::handle::CbReturn;
 use crate::handle::Handle;
 use crate::lrmirrorlist::{detect_protocol, InternalMirror, Protocol};
-use crate::rcodes::LrRc;
+
 use crate::util::{is_local_path, pathconcat};
 
 pub const LR_DOWNLOADER_MAXIMAL_RESUME_COUNT: i64 = 1;
@@ -456,7 +457,7 @@ impl<'t, 'a> Batch<'t, 'a> {
         // Tear down still-running transfers on batch error
         if let Err(e) = &result {
             let msg = format!("Not finished - interrupted by error: {}", e.msg);
-            while let Some(mut ts) = self.running.pop() {
+            while let Some(ts) = self.running.pop() {
                 unsafe {
                     curl_multi_remove_handle(self.multi, ts.easy);
                     curl_easy_cleanup(ts.easy);
@@ -1073,7 +1074,6 @@ impl<'t, 'a> Batch<'t, 'a> {
         let idx = ts.target_idx;
         let handle_id = ts.handle_id;
         let mirror_id = ts.mirror_id;
-        let header_state = ts.header_state;
         let ts_cbrc = ts.cb_return_code;
 
         // Give the progress callback back to the target

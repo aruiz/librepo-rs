@@ -11,11 +11,15 @@
 //! values emit warnings (optionally delivered to a user callback which may
 //! abort the parse) instead of failing; only structural errors (malformed
 //! XML, missing mandatory elements) are fatal.
+//!
+//! [`parse_xml`] is the shared quick-xml event driver: it maintains the
+//! open-element stack and depth counters and dispatches to the parser's
+//! `on_start`/`on_end` handlers.
 
-use std::io::Read;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
+use crate::rcodes::{LrError, LrResult, LrRc};
 
 /// `LrXmlParserWarningType`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,49 +97,6 @@ pub fn strtoll_base0(s: &str) -> (i64, bool) {
     (val, fully)
 }
 
-/// Buffered XML reading.
-pub struct XmlReader<R: Read> {
-    reader: R,
-    buf: Vec<u8>,
-    pos: usize,
-    eof: bool,
-}
-
-impl<R: Read> XmlReader<R> {
-    pub fn new(reader: R) -> Self {
-        XmlReader {
-            reader,
-            buf: Vec::new(),
-            pos: 0,
-            eof: false,
-        }
-    }
-
-    /// Read the whole remaining input (metalink/repomd files are small).
-    pub fn read_all(&mut self) -> LrResult<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match self.reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => out.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(LrError::new(
-                        LrRc::Io,
-                        format!("Error while reading xml: {}", e),
-                    ))
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn into_inner(self) -> R {
-        self.reader
-    }
-}
-
 /// Emit a warning through the optional callback; propagate abort errors.
 pub fn warn(
     cb: &mut Option<&mut WarningCb>,
@@ -148,9 +109,144 @@ pub fn warn(
     Ok(())
 }
 
-/// Helper: human tag path for warning messages, e.g. "metalink/files".
-pub fn tag_context(stack: &[String]) -> String {
-    stack.join("/")
+/// Parse an integer-typed element value (`strtoll_base0` plus the "bad
+/// value" warning); used by the metalink/repomd end handlers.
+pub(crate) fn parse_int_content(
+    warningcb: &mut Option<&mut WarningCb>,
+    label: &str,
+    content: &str,
+) -> LrResult<i64> {
+    let (val, ok) = strtoll_base0(content);
+    if !ok {
+        warn(
+            warningcb,
+            WarningType::BadAttrVal,
+            format!("Bad {} value \"{}\"", label, content),
+        )?;
+    }
+    Ok(val)
+}
+
+// ---------------------------------------------------------------------------
+// Shared quick-xml driver
+// ---------------------------------------------------------------------------
+
+/// Slurp a whole XML file into a string (metalink/repomd files are small).
+pub(crate) fn read_input(fd: std::fs::File) -> LrResult<String> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::BufReader::new(fd)
+        .read_to_string(&mut input)
+        .map_err(|e| LrError::new(LrRc::Io, format!("Error while reading xml: {}", e)))?;
+    Ok(input)
+}
+
+/// 1-based line number of byte offset `pos` in `input`.
+pub(crate) fn line_of(input: &str, pos: usize) -> usize {
+    input.as_bytes()[..pos.min(input.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+pub(crate) fn parse_error(input: &str, pos: usize, detail: &str) -> LrError {
+    LrError::new(
+        LrRc::XmlParser,
+        format!("Parse error at line: {} ({})", line_of(input, pos), detail),
+    )
+}
+
+/// Value of attribute `name` of element `e`, if present.
+pub(crate) fn attr(e: &BytesStart, name: &str) -> Option<String> {
+    e.attributes().find_map(|a| match a {
+        Ok(a) if a.key.as_ref() == name.as_bytes() => {
+            Some(String::from_utf8_lossy(&a.value).into_owned())
+        }
+        _ => None,
+    })
+}
+
+/// Bookkeeping contract between [`parse_xml`] and a parser's state.
+pub(crate) trait XmlDocState {
+    /// Enter a container element (Start): push its name, increase depth.
+    fn enter(&mut self, name: String);
+    /// Enter an empty element (Empty): push its name only.
+    fn enter_empty(&mut self, name: String);
+    /// Leave an element: pop its name; `end` also decreases depth.
+    fn leave(&mut self, end: bool);
+    /// Whether text/CData events should be captured right now.
+    fn wants_content(&self) -> bool;
+    /// Accumulate captured text/CData content.
+    fn add_text(&mut self, text: &str);
+    /// True when the document ended with elements still open.
+    fn unclosed(&self) -> bool;
+}
+
+/// The shared event loop: dispatches quick-xml events to `on_start` /
+/// `on_end` while maintaining the element stack in `st`.
+///
+/// `on_start` runs before the element is pushed onto the stack; `on_end`
+/// runs while the element is still on the stack (so `cur()` inside the
+/// handler is the element being closed).
+pub(crate) fn parse_xml<S: XmlDocState>(
+    input: &str,
+    st: &mut S,
+    warningcb: &mut Option<&mut WarningCb>,
+    on_start: fn(&mut S, &BytesStart, &str, &mut Option<&mut WarningCb>) -> LrResult<()>,
+    on_end: fn(&mut S, &str, &mut Option<&mut WarningCb>) -> LrResult<()>,
+) -> LrResult<()> {
+    let mut reader = Reader::from_str(input);
+    reader.config_mut().check_end_names = true;
+
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| parse_error(input, reader.buffer_position() as usize, &e.to_string()))?;
+        match event {
+            Event::Start(ref e) => {
+                let name = el_name(e.name());
+                on_start(st, e, &name, warningcb)?;
+                st.enter(name);
+            }
+            Event::Empty(ref e) => {
+                let name = el_name(e.name());
+                on_start(st, e, &name, warningcb)?;
+                st.enter_empty(name.clone());
+                on_end(st, &name, warningcb)?;
+                st.leave(false);
+            }
+            Event::End(ref e) => {
+                let name = el_name(e.name());
+                on_end(st, &name, warningcb)?;
+                st.leave(true);
+            }
+            Event::Text(ref t) => {
+                if st.wants_content() {
+                    let text = t.xml_content().map_err(|e| {
+                        parse_error(input, reader.buffer_position() as usize, &e.to_string())
+                    })?;
+                    st.add_text(&text);
+                }
+            }
+            Event::CData(ref t) => {
+                if st.wants_content() {
+                    st.add_text(&String::from_utf8_lossy(t.as_ref()));
+                }
+            }
+            Event::Eof => break,
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_) => {}
+        }
+    }
+
+    if st.unclosed() {
+        return Err(parse_error(input, input.len(), "Unexpected end of XML document"));
+    }
+    Ok(())
+}
+
+fn el_name(name: quick_xml::name::QName<'_>) -> String {
+    std::str::from_utf8(name.as_ref()).unwrap_or("").to_string()
 }
 
 #[cfg(test)]

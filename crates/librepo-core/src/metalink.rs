@@ -12,12 +12,13 @@
 //! wins; unknown tags inside the matched subtree produce warnings and are
 //! skipped; everything else is tolerant.
 
-use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
+use quick_xml::events::BytesStart;
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
-use crate::xmlparser::{strtoll_base0, warn, WarningCb, WarningType};
+use crate::rcodes::{LrError, LrResult, LrRc};
+use crate::xmlparser::{
+    attr, parse_int_content, parse_xml, read_input, strtoll_base0, warn, WarningCb, WarningType,
+    XmlDocState,
+};
 
 /// `LrMetalinkHash`
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -66,10 +67,14 @@ enum ContentTarget {
 }
 
 struct ParserState {
-    /// Depth of the stack of currently open elements (root = 1).
-    depth: usize,
+    /// The metalink being built (taken by `parse_file` on success).
+    metalink: Metalink,
+    /// The exact `<file name="...">` value to look for.
+    filename: String,
     /// Names of open elements (index 0 = root).
     stack: Vec<String>,
+    /// Depth of the stack of currently open elements (root = 1).
+    depth: usize,
     /// Set once a file element matching `filename` has been entered.
     found: bool,
     /// Depth at which an unknown-tag subtree is being skipped
@@ -89,28 +94,31 @@ impl ParserState {
     fn cur(&self) -> &str {
         self.stack.last().map(|s| s.as_str()).unwrap_or("")
     }
+}
 
-    fn parent(&self) -> &str {
-        self.stack
-            .get(self.stack.len().saturating_sub(2))
-            .map(|s| s.as_str())
-            .unwrap_or("")
+impl XmlDocState for ParserState {
+    fn enter(&mut self, name: String) {
+        self.depth += 1;
+        self.stack.push(name);
     }
-}
-
-fn line_of(input: &str, pos: usize) -> usize {
-    input.as_bytes()[..pos.min(input.len())]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
-}
-
-fn parse_error(input: &str, pos: usize, detail: &str) -> LrError {
-    LrError::new(
-        LrRc::XmlParser,
-        format!("Parse error at line: {} ({})", line_of(input, pos), detail),
-    )
+    fn enter_empty(&mut self, name: String) {
+        self.stack.push(name);
+    }
+    fn leave(&mut self, end: bool) {
+        self.stack.pop();
+        if end {
+            self.depth = self.depth.saturating_sub(1);
+        }
+    }
+    fn wants_content(&self) -> bool {
+        self.content != ContentTarget::None && self.ignore_depth == 0
+    }
+    fn add_text(&mut self, text: &str) {
+        self.content_buf.push_str(text);
+    }
+    fn unclosed(&self) -> bool {
+        self.depth != 0 || !self.stack.is_empty()
+    }
 }
 
 /// Implements `lr_metalink_parse_file`.
@@ -122,27 +130,16 @@ pub fn parse_file(
     filename: &str,
     mut warningcb: Option<&mut WarningCb>,
 ) -> LrResult<Metalink> {
-    use std::io::Read;
-
-    let mut input = String::new();
-    {
-        let mut reader = std::io::BufReader::new(fd);
-        reader
-            .read_to_string(&mut input)
-            .map_err(|e| LrError::new(LrRc::Io, format!("Error while reading xml: {}", e)))?;
-    }
-
-    let mut metalink = Metalink {
-        filename: filename.to_string(),
-        ..Default::default()
-    };
-
-    let mut reader = Reader::from_str(&input);
-    reader.config_mut().check_end_names = true;
+    let input = read_input(fd)?;
 
     let mut st = ParserState {
-        depth: 0,
+        metalink: Metalink {
+            filename: filename.to_string(),
+            ..Default::default()
+        },
+        filename: filename.to_string(),
         stack: Vec::new(),
+        depth: 0,
         found: false,
         ignore_depth: 0,
         in_file: false,
@@ -152,84 +149,22 @@ pub fn parse_file(
         content_buf: String::new(),
     };
 
-    loop {
-        let event = reader
-            .read_event()
-            .map_err(|e| parse_error(&input, reader.buffer_position() as usize, &e.to_string()))?;
-        match event {
-            Event::Start(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                handle_start(&mut st, &mut metalink, &mut reader, &input, e, &name, filename, &mut warningcb)?;
-                st.depth += 1;
-                st.stack.push(name);
-            }
-            Event::Empty(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                // Empty element == start + end with no content.
-                handle_start(&mut st, &mut metalink, &mut reader, &input, e, &name, filename, &mut warningcb)?;
-                st.stack.push(name.clone());
-                handle_end(&mut st, &mut metalink, &name, &mut warningcb)?;
-                st.stack.pop();
-            }
-            Event::End(ref e) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
-                handle_end(&mut st, &mut metalink, &name, &mut warningcb)?;
-                st.stack.pop();
-                if st.depth > 0 {
-                    st.depth -= 1;
-                }
-            }
-            Event::Text(ref t) => {
-                if st.content != ContentTarget::None && st.ignore_depth == 0 {
-                    let text = t
-                        .xml_content()
-                        .map_err(|e| parse_error(&input, reader.buffer_position() as usize, &e.to_string()))?;
-                    st.content_buf.push_str(&text);
-                }
-            }
-            Event::CData(ref t) => {
-                if st.content != ContentTarget::None && st.ignore_depth == 0 {
-                    st.content_buf
-                        .push_str(&String::from_utf8_lossy(t.as_ref()));
-                }
-            }
-            Event::Eof => break,
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_) => {}
-        }
-    }
-
-    if st.depth != 0 || !st.stack.is_empty() {
-        return Err(parse_error(&input, input.len(), "Unexpected end of XML document"));
-    }
+    parse_xml(&input, &mut st, &mut warningcb, handle_start, handle_end)?;
 
     if !st.found {
         return Err(LrError::new(
             LrRc::MlBad,
-            format!("file \"{}\" was not found in metalink", filename),
+            format!("file \"{}\" was not found in metalink", st.filename),
         ));
     }
 
-    Ok(metalink)
-}
-
-fn attr(e: &BytesStart, name: &str) -> Option<String> {
-    e.attributes()
-        .find_map(|a| match a {
-            Ok(a) if a.key.as_ref() == name.as_bytes() => {
-                Some(String::from_utf8_lossy(&a.value).into_owned())
-            }
-            _ => None,
-        })
+    Ok(st.metalink)
 }
 
 fn handle_start(
     st: &mut ParserState,
-    metalink: &mut Metalink,
-    reader: &mut Reader<&[u8]>,
-    input: &str,
     e: &BytesStart,
     name: &str,
-    filename: &str,
     warningcb: &mut Option<&mut WarningCb>,
 ) -> LrResult<()> {
     // Inside an ignored (unknown) subtree: only track depth.
@@ -258,7 +193,7 @@ fn handle_start(
                     ));
                 }
             };
-            if name_attr == filename {
+            if name_attr == st.filename {
                 st.found = true;
                 st.in_file = true;
             } else {
@@ -274,7 +209,7 @@ fn handle_start(
             "mm0:alternates" => {}
             "resources" => {}
             other => {
-                unknown_tag(st, reader, input, other, warningcb)?;
+                unknown_tag(st, other, warningcb)?;
             }
         },
         // verification / hash  (works for both the primary verification
@@ -290,7 +225,7 @@ fn handle_start(
                             value: String::new(),
                         });
                     } else {
-                        metalink.hashes.push(MetalinkHash {
+                        st.metalink.hashes.push(MetalinkHash {
                             type_: t,
                             value: String::new(),
                         });
@@ -318,7 +253,7 @@ fn handle_start(
             "size" => st.content = ContentTarget::Size,
             "verification" => {}
             other => {
-                unknown_tag(st, reader, input, other, warningcb)?;
+                unknown_tag(st, other, warningcb)?;
             }
         },
         // resources / url
@@ -344,11 +279,11 @@ fn handle_start(
                     )?;
                 }
             }
-            metalink.urls.push(murl);
+            st.metalink.urls.push(murl);
         }
         // Unknown element anywhere else
         _ => {
-            unknown_tag(st, reader, input, name, warningcb)?;
+            unknown_tag(st, name, warningcb)?;
         }
     }
     Ok(())
@@ -356,8 +291,6 @@ fn handle_start(
 
 fn unknown_tag(
     st: &mut ParserState,
-    _reader: &mut Reader<&[u8]>,
-    _input: &str,
     name: &str,
     warningcb: &mut Option<&mut WarningCb>,
 ) -> LrResult<()> {
@@ -372,7 +305,6 @@ fn unknown_tag(
 
 fn handle_end(
     st: &mut ParserState,
-    metalink: &mut Metalink,
     name: &str,
     warningcb: &mut Option<&mut WarningCb>,
 ) -> LrResult<()> {
@@ -384,33 +316,19 @@ fn handle_end(
 
     match st.content {
         ContentTarget::Timestamp => {
-            let (val, ok) = strtoll_base0(&st.content_buf);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad timestamp value \"{}\"", st.content_buf),
-                )?;
-            }
+            let val = parse_int_content(warningcb, "timestamp", &st.content_buf)?;
             if st.in_alternate {
                 st.alternate.timestamp = val;
             } else {
-                metalink.timestamp = val;
+                st.metalink.timestamp = val;
             }
         }
         ContentTarget::Size => {
-            let (val, ok) = strtoll_base0(&st.content_buf);
-            if !ok {
-                warn(
-                    warningcb,
-                    WarningType::BadAttrVal,
-                    format!("Bad size value \"{}\"", st.content_buf),
-                )?;
-            }
+            let val = parse_int_content(warningcb, "size", &st.content_buf)?;
             if st.in_alternate {
                 st.alternate.size = val;
             } else {
-                metalink.size = val;
+                st.metalink.size = val;
             }
         }
         ContentTarget::Hash => {
@@ -419,13 +337,13 @@ fn handle_end(
                 if let Some(h) = st.alternate.hashes.last_mut() {
                     h.value = value;
                 }
-            } else if let Some(h) = metalink.hashes.last_mut() {
+            } else if let Some(h) = st.metalink.hashes.last_mut() {
                 h.value = value;
             }
         }
         ContentTarget::Url => {
             let value = std::mem::take(&mut st.content_buf);
-            if let Some(u) = metalink.urls.last_mut() {
+            if let Some(u) = st.metalink.urls.last_mut() {
                 u.url = value;
             }
         }
@@ -435,7 +353,9 @@ fn handle_end(
     st.content_buf.clear();
 
     if st.in_alternate && name == "mm0:alternate" && st.cur() == "mm0:alternate" {
-        metalink.alternates.push(std::mem::take(&mut st.alternate));
+        st.metalink
+            .alternates
+            .push(std::mem::take(&mut st.alternate));
         st.in_alternate = false;
     }
     if st.in_file && name == "file" && st.cur() == "file" {

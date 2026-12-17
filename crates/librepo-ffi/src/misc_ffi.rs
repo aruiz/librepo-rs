@@ -9,9 +9,8 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::os::unix::io::FromRawFd;
-use std::rc::Rc;
 
-use librepo_core::checksum::LrError;
+use librepo_core::rcodes::LrError;
 use librepo_core::rcodes::LrRc;
 
 use crate::error::{guard_bool, cstr, cstr_opt, guard, strdup_rust};
@@ -835,15 +834,6 @@ pub unsafe extern "C" fn lr_yum_repoconfs_get_list(
     }
 }
 
-unsafe extern "C" fn free_repoconf_state(p: *mut c_void) {
-    unsafe {
-        if p.is_null() {
-            return;
-        }
-        drop(Box::from_raw(p as *mut LrYumRepoConfState));
-    }
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_add_empty_conf(
     confs: *mut LrYumRepoConfsState,
@@ -950,7 +940,7 @@ pub unsafe extern "C" fn lr_repoutil_yum_check_repo(
     })
 }
 
-fn check_repo(path: &str) -> librepo_core::checksum::LrResult<()> {
+fn check_repo(path: &str) -> librepo_core::rcodes::LrResult<()> {
     // Checksums of all repomd records must match.
     let repomd_path = if path.ends_with("repomd.xml") {
         path.to_string()

@@ -9,8 +9,7 @@
 
 use std::io::{BufRead, BufReader};
 
-use crate::checksum::{LrError, LrResult};
-use crate::rcodes::LrRc;
+use crate::rcodes::{LrError, LrResult, LrRc};
 
 /// Rust side of `LrMirrorlist`.
 #[derive(Debug, Default, Clone)]
