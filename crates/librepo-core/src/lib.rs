@@ -14,11 +14,14 @@
 pub mod checksum;
 pub mod curl;
 pub mod downloader;
+pub mod fastestmirror;
+pub mod gpg;
 pub mod handle;
 pub mod lrmirrorlist;
 pub mod metalink;
 pub mod mirrorlist;
 pub mod rcodes;
+pub mod repoconf;
 pub mod repomd;
 pub mod url_substitution;
 pub mod util;
