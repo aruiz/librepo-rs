@@ -1,0 +1,24 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "librepo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust core of librepo-rs: repo metadata/package download engine on top of libcurl"
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+quick-xml = { workspace = true }
+md-5 = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,73 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<comps>
+  <group>
+    <id>programs</id>
+    <name>Test Programs</name>
+    <description>Test Programs, for testing.</description>
+    <default>false</default>
+    <uservisible>true</uservisible>
+    <packagelist>
+      <packagereq type="mandatory">anvilgraph</packagereq>
+      <packagereq type="default">bramblevault</packagereq>
+      <packagereq type="optional">cricketsort</packagereq>
+      <packagereq type="mandatory">dunescope</packagereq>
+      <packagereq type="default">emberloom</packagereq>
+      <packagereq type="optional">gantrygraph</packagereq>
+      <packagereq type="mandatory">junipertrack</packagereq>
+      <packagereq type="default">lanternweave</packagereq>
+      <packagereq type="optional">lichenpress</packagereq>
+      <packagereq type="mandatory">lichensort</packagereq>
+      <packagereq type="default">marblecast</packagereq>
+      <packagereq type="optional">marbleloom</packagereq>
+      <packagereq type="mandatory">marblesort</packagereq>
+      <packagereq type="default">orbitloom</packagereq>
+      <packagereq type="optional">otterloom</packagereq>
+      <packagereq type="mandatory">pebblecast</packagereq>
+      <packagereq type="default">pebbledeck</packagereq>
+      <packagereq type="optional">pebbleforge</packagereq>
+      <packagereq type="mandatory">quarryforge</packagereq>
+      <packagereq type="default">raftpress</packagereq>
+      <packagereq type="optional">sextantweave</packagereq>
+      <packagereq type="mandatory">spindleloom</packagereq>
+      <packagereq type="default">tundrascope</packagereq>
+      <packagereq type="optional">velvetloom</packagereq>
+      <packagereq type="mandatory">velvetscope</packagereq>
+      <packagereq type="default">walnutdeck</packagereq>
+    </packagelist>
+  </group>
+  <group>
+    <id>development</id>
+    <name>Test Development</name>
+    <description>Test Development, for testing.</description>
+    <default>false</default>
+    <uservisible>true</uservisible>
+    <packagelist>
+      <packagereq type="mandatory">anvilgraph-devel</packagereq>
+      <packagereq type="default">bramblevault-devel</packagereq>
+      <packagereq type="optional">cricketsort-devel</packagereq>
+      <packagereq type="mandatory">dunescope-devel</packagereq>
+      <packagereq type="default">gantrygraph-devel</packagereq>
+      <packagereq type="optional">junipertrack-devel</packagereq>
+      <packagereq type="mandatory">lanternweave-devel</packagereq>
+      <packagereq type="default">lichensort-devel</packagereq>
+      <packagereq type="optional">orbitloom-devel</packagereq>
+      <packagereq type="mandatory">otterloom-devel</packagereq>
+      <packagereq type="default">pebbledeck-devel</packagereq>
+      <packagereq type="optional">pebbleforge-devel</packagereq>
+      <packagereq type="mandatory">spindleloom-devel</packagereq>
+      <packagereq type="default">tundrascope-devel</packagereq>
+      <packagereq type="optional">velvetscope-devel</packagereq>
+      <packagereq type="mandatory">walnutdeck-devel</packagereq>
+    </packagelist>
+  </group>
+  <category>
+    <id>everything</id>
+    <name>Everything</name>
+    <description>Both groups.</description>
+    <display_order>10</display_order>
+    <grouplist>
+      <groupid>programs</groupid>
+      <groupid>development</groupid>
+    </grouplist>
+  </category>
+</comps>

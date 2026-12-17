@@ -1,0 +1,24 @@
+// Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+// Copyright (C) 2026 Red Hat, LLC
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! librepo-core: pure Rust implementation of the librepo download engine.
+//!
+//! This crate contains all logic (parsing, download state machines, mirror
+//! failover, checksums) and is free of GLib types.  The `librepo-ffi` crate
+//! wraps it into the C ABI (GLib flavored) expected by librepo consumers.
+
+pub mod checksum;
+pub mod lrmirrorlist;
+pub mod metalink;
+pub mod mirrorlist;
+pub mod rcodes;
+pub mod repomd;
+pub mod url_substitution;
+pub mod xmlparser;
+
+/// Library version.
+pub const VERSION: &str = "1.22.1";

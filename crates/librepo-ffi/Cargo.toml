@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "librepo-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI (GLib-flavored) wrapper around librepo-core, API/ABI compatible with librepo"
+
+[lib]
+name = "repo"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+librepo-core = { path = "../librepo-core" }
+libc = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
