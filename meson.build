@@ -1,0 +1,135 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+project('librepo', 'c',
+  version: '1.22.1',
+  license: 'MPL-2.0',
+  meson_version: '>= 1.0.0')
+
+cc = meson.get_compiler('c')
+glib_dep = dependency('glib-2.0')
+gio_dep = dependency('gio-2.0')
+
+# ---------------------------------------------------------------------------
+# The distributable shared library
+#
+# The Rust side is built by cargo (librepo-core + librepo-ffi); meson wraps
+# it because the variadic C entry points in the shim cannot be exported from
+# a rustc cdylib.  build-aux/meson-dist.py runs cargo, links librepo.so.0
+# with `cc -shared --whole-archive`, splits the debug info into a companion
+# .debug file, and strips the library.
+# ---------------------------------------------------------------------------
+
+python = find_program('python3')
+cargo = find_program('cargo')
+pkgcfg = find_program('pkg-config')
+objcopy = find_program('objcopy')
+strip = find_program('strip')
+
+librepo = custom_target(
+  'librepo',
+  output: ['librepo.so.0', 'librepo.so.0.debug'],
+  command: [
+    python, files('build-aux/meson-dist.py'),
+    '--src-root', meson.project_source_root(),
+    '--target-dir', meson.current_build_dir() / 'cargo-target',
+    '--cargo', cargo.full_path(),
+    '--cc', cc.cmd_array()[0],
+    '--pkg-config', pkgcfg.full_path(),
+    '--objcopy', objcopy.full_path(),
+    '--strip', strip.full_path(),
+    '--so', '@OUTPUT0@',
+    '--debug', '@OUTPUT1@',
+  ],
+  console: true,
+  build_by_default: true,
+  # ninja cannot see the Rust sources; always invoke the step and let
+  # cargo's own incremental build decide what to rebuild.
+  build_always_stale: true,
+  install: true,
+  install_dir: [get_option('libdir'), get_option('libdir')],
+)
+
+# Development symlink so `-lrepo` (librepo.pc) resolves; dnf and friends
+# link against the soname librepo.so.0.
+install_symlink('librepo.so', pointing_to: 'librepo.so.0',
+  install_dir: get_option('libdir'))
+
+librepo_headers = files(
+    'include/librepo/checksum.h',
+    'include/librepo/downloader.h',
+    'include/librepo/downloadtarget.h',
+    'include/librepo/fastestmirror.h',
+    'include/librepo/gpg.h',
+    'include/librepo/handle.h',
+    'include/librepo/librepo.h',
+    'include/librepo/metadata_downloader.h',
+    'include/librepo/metalink.h',
+    'include/librepo/mirrorlist.h',
+    'include/librepo/package_downloader.h',
+    'include/librepo/rcodes.h',
+    'include/librepo/repoconf.h',
+    'include/librepo/repomd.h',
+    'include/librepo/repoutil_yum.h',
+    'include/librepo/result.h',
+    'include/librepo/types.h',
+    'include/librepo/url_substitution.h',
+    'include/librepo/util.h',
+    'include/librepo/version.h',
+    'include/librepo/xmlparser.h',
+    'include/librepo/yum.h',
+  )
+
+install_headers(librepo_headers, subdir: 'librepo')
+
+# pkg-config file
+pc_data = configuration_data()
+pc_data.set('prefix', get_option('prefix'))
+pc_data.set('libdir', get_option('prefix') / get_option('libdir'))
+pc_data.set('includedir', get_option('prefix') / get_option('includedir'))
+pc_data.set('version', meson.project_version())
+configure_file(
+  input: 'librepo.pc',
+  output: 'librepo.pc',
+  configuration: pc_data,
+  install: true,
+  install_dir: get_option('libdir') / 'pkgconfig',
+)
+
+# ---------------------------------------------------------------------------
+# API documentation (Doxygen HTML)
+# ---------------------------------------------------------------------------
+
+doxygen = find_program('doxygen', required: get_option('docs'))
+
+if doxygen.found()
+  doxy_data = configuration_data()
+  doxy_data.set('version', meson.project_version())
+  doxy_data.set('srcdir', meson.project_source_root())
+  doxy_data.set('builddir', meson.current_build_dir())
+  doxyfile = configure_file(
+    input: 'doc/Doxyfile.in',
+    output: 'Doxyfile',
+    configuration: doxy_data,
+  )
+
+  custom_target('librepo-doc',
+    input: [doxyfile, librepo_headers],
+    output: 'librepo-doc.stamp',
+    command: [
+      python, files('build-aux/run-doxygen.py'),
+      doxygen, doxyfile, '@OUTPUT@',
+    ],
+    # opt-in: only built when asked for
+    build_by_default: false,
+  )
+endif
+
+summary({
+  'API docs (doxygen)': doxygen.found(),
+  'install prefix': get_option('prefix'),
+}, section: 'librepo')

@@ -14,7 +14,12 @@ description = "C ABI (GLib-flavored) wrapper around librepo-core, API/ABI compat
 
 [lib]
 name = "repo"
-crate-type = ["cdylib", "rlib"]
+# cdylib: cargo-linked shared library
+# staticlib: for the distribution build, where shim.o and the Rust code
+# are linked into librepo.so.0 with a manual `gcc -shared` command so the
+# variadic C entry points are exported (rustc's cdylib export list would
+# keep them local).
+crate-type = ["cdylib", "rlib", "staticlib"]
 
 [build-dependencies]
 cc = "1.14"

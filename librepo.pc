@@ -1,10 +1,10 @@
-prefix=/usr
-libdir=${prefix}/lib64
-includedir=${prefix}/include
+prefix=@prefix@
+libdir=@libdir@
+includedir=@includedir@
 
 Name: librepo
 Description: A library providing (libcURL like) API to downloading repository metadata and packages (Rust implementation)
-Version: 1.22.1
+Version: @version@
 Requires: glib-2.0
 Libs: -L${libdir} -lrepo
 Cflags: -I${includedir}

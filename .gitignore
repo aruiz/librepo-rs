@@ -1,4 +1,17 @@
 /target
 Cargo.lock
 *.so
+*.so.0
 *.o
+
+# mkdtemp("librepo-XXXXXX") dirs leaked by test runs
+librepo-??????/
+
+# meson build directories
+/build/
+
+# unstripped intermediate from the dist link
+*.unstripped
+
+# benchmarks live on disk only
+/bench/

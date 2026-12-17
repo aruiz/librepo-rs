@@ -1,0 +1,27 @@
+# Doxygen configuration for librepo.
+#
+# Only the settings that differ from doxygen's defaults.  Processed by
+# meson's configure_file (@version@ / @srcdir@ / @builddir@).
+
+DOXYFILE_ENCODING      = UTF-8
+PROJECT_NAME           = "Librepo library"
+PROJECT_NUMBER         = @version@
+PROJECT_BRIEF          = "Library for downloading linux repository metadata and packages"
+OUTPUT_DIRECTORY       = @builddir@
+
+OPTIMIZE_OUTPUT_FOR_C  = YES
+EXTRACT_ALL            = NO
+
+INPUT                  = @srcdir@/include/librepo
+FILE_PATTERNS          = *.h
+RECURSIVE              = NO
+INPUT_ENCODING         = UTF-8
+
+ENABLE_PREPROCESSING   = YES
+
+GENERATE_HTML          = YES
+HTML_OUTPUT            = doc-html
+GENERATE_TREEVIEW      = YES
+SEARCHENGINE           = YES
+GENERATE_LATEX         = NO
+QUIET                  = YES

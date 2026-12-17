@@ -5,6 +5,19 @@ Rust. librepo is the library DNF uses to download repository metadata and
 packages. This one builds a `librepo.so.0` you can swap in for the
 original.
 
+## Building
+
+You need Rust 1.88, meson, a C compiler, pkg-config, binutils, the GLib
+development files, libcurl and `gpg`.
+
+```sh
+meson setup build
+meson compile -C build
+cargo test
+```
+
+`meson install -C build` installs the library, headers and `librepo.pc`.
+
 ## License
 
 MPL 2.0, see `COPYING`.
