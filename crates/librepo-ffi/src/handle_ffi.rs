@@ -94,6 +94,9 @@ unsafe fn setopt_impl(
     option: c_int,
     value: OptValue,
 ) -> glib_ffi::gboolean {
+    if std::env::var_os("LR_DEBUG_FFI").is_some() {
+        eprintln!("TRACE setopt: handle={:p} option={}", handle, option);
+    }
     guard_bool(err, handle_domain(), || {
         let state = unsafe { handle_state(handle) }
             .cloned()
@@ -272,11 +275,12 @@ pub unsafe extern "C" fn rust_lr_handle_setopt_progresscb(
     };
     match cb {
         Some(f) => {
-            let closure: Rc<RefCell<dyn FnMut(f64, f64) -> CbReturn>> =
-                Rc::new(RefCell::new(move |total, now| {
-                    let rc = unsafe { f(std::ptr::null_mut(), total, now) };
-                    CbReturn::from_int(rc)
-                }));
+            let closure: Rc<
+                RefCell<dyn FnMut(*mut c_void, f64, f64) -> CbReturn>,
+            > = Rc::new(RefCell::new(move |data: *mut c_void, total, now| {
+                let rc = unsafe { f(data, total, now) };
+                CbReturn::from_int(rc)
+            }));
             state.borrow_mut().progress_closure = Some(Rc::clone(&closure) as _);
             state.borrow_mut().user_cb = Some(f as *mut c_void);
         }
@@ -301,16 +305,17 @@ pub unsafe extern "C" fn rust_lr_handle_setopt_hmfcb(
     };
     match cb {
         Some(f) => {
-            let closure: Rc<RefCell<dyn FnMut(String, String, String) -> CbReturn>> =
-                Rc::new(RefCell::new(move |msg: String, url: String, metadata: String| {
+            let closure: Rc<
+                RefCell<dyn FnMut(*mut c_void, String, String, String) -> CbReturn>,
+            > = Rc::new(RefCell::new(
+                move |data: *mut c_void, msg: String, url: String, metadata: String| {
                     let c_msg = std::ffi::CString::new(msg).unwrap_or_default();
                     let c_url = std::ffi::CString::new(url).unwrap_or_default();
                     let c_md = std::ffi::CString::new(metadata).unwrap_or_default();
-                    let rc = unsafe {
-                        f(std::ptr::null_mut(), c_msg.as_ptr(), c_url.as_ptr(), c_md.as_ptr())
-                    };
+                    let rc = unsafe { f(data, c_msg.as_ptr(), c_url.as_ptr(), c_md.as_ptr()) };
                     CbReturn::from_int(rc)
-                }));
+                },
+            ));
             state.borrow_mut().hmf_closure = Some(Rc::clone(&closure) as _);
             state.borrow_mut().hmfcb = Some(f as *mut c_void);
         }
@@ -728,6 +733,11 @@ pub unsafe extern "C" fn lr_handle_perform(
     result: *mut crate::targets::LrResultState,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
+    if std::env::var_os("LR_DEBUG_FFI").is_some() {
+        let state = unsafe { handle_state(handle) };
+        let mirrors = state.map(|s| s.borrow().internal_mirrorlist.len()).unwrap_or(usize::MAX);
+        eprintln!("TRACE perform: handle={:p} mirrors={}", handle, mirrors);
+    }
     let domain = unsafe { glib_ffi::quark(rcodes::quarks::YUM) };
     guard_bool(err, domain, || {
         let state = unsafe { handle_state(handle) }

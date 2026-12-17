@@ -74,48 +74,81 @@ impl LrResultState {
     /// Drop the C views (strings live in the chunk / strdup'ed fields).
     pub fn clear(&mut self) {
         unsafe {
+            // NOTE on ownership: strings created by chunk_insert() live
+            // inside the GStringChunk and MUST NOT be individually freed;
+            // the chunk itself frees them all at once.
+            if std::env::var_os("LR_DEBUG_FFI").is_some() {
+                eprintln!("TRACE clear: enter c_repo={} c_repomd={} chunk={:?}",
+                    self.c_repo.is_some(), self.c_repomd.is_some(), self.repo_chunk);
+            }
             if let Some(repo) = self.c_repo.take() {
                 let r: &LrYumRepo = &repo;
-                // nodes are g_malloc'ed; strings are chunk/g_malloc'ed
+                // path nodes are g_malloc'ed; their strings are chunk-owned
                 let mut cur = r.paths;
                 while !cur.is_null() {
                     let rp = (*cur).data as *mut LrYumRepoPath;
                     if !rp.is_null() {
-                        crate::glib_ffi::g_free((*rp).type_ as *mut std::ffi::c_void);
-                        crate::glib_ffi::g_free((*rp).path as *mut std::ffi::c_void);
                         crate::glib_ffi::g_free(rp as *mut std::ffi::c_void);
                     }
                     let next = (*cur).next;
                     crate::glib_ffi::g_slist_free_1(cur);
                     cur = next;
                 }
-                for f in [
-                    &r.repomd, &r.url, &r.destdir, &r.signature, &r.mirrorlist, &r.metalink,
-                ] {
-                    crate::glib_ffi::g_free(*f as *mut std::ffi::c_void);
+                // repomd/url/destdir/signature/mirrorlist/metalink: chunk-owned
+                if std::env::var_os("LR_DEBUG_FFI").is_some() {
+                    eprintln!("TRACE clear: c_repo freed");
                 }
             }
             if let Some(repomd) = self.c_repomd.take() {
                 let rm: &LrYumRepoMd = &repomd;
-                for list in [
-                    rm.repo_tags, rm.content_tags, rm.distro_tags, rm.records,
-                ] {
+                // repo_tags/content_tags data are chunk strings: free shells only
+                for list in [rm.repo_tags, rm.content_tags] {
                     let mut cur = list;
                     while !cur.is_null() {
-                        let p = (*cur).data;
                         let next = (*cur).next;
                         crate::glib_ffi::g_slist_free_1(cur);
-                        // nodes / strings are owned by their chunks or g_free'ed
-                        if !p.is_null() {
-                            crate::glib_ffi::g_free(p);
-                        }
                         cur = next;
                     }
                 }
+                // distro nodes are g_malloc'ed; their strings are chunk-owned
+                let mut cur = rm.distro_tags;
+                while !cur.is_null() {
+                    let p = (*cur).data;
+                    let next = (*cur).next;
+                    crate::glib_ffi::g_slist_free_1(cur);
+                    if !p.is_null() {
+                        crate::glib_ffi::g_free(p);
+                    }
+                    cur = next;
+                }
+                // records own their own chunk + the node
+                let mut cur = rm.records;
+                while !cur.is_null() {
+                    let rec = (*cur).data as *mut LrYumRepoMdRecord;
+                    let next = (*cur).next;
+                    crate::glib_ffi::g_slist_free_1(cur);
+                    if !rec.is_null() {
+                        if std::env::var_os("LR_DEBUG_FFI").is_some() {
+                            eprintln!("TRACE clear: freeing record {:p} chunk {:p}", rec, (*rec).chunk);
+                        }
+                        if !(*rec).chunk.is_null() {
+                            crate::glib_ffi::g_string_chunk_free((*rec).chunk);
+                        }
+                        crate::glib_ffi::g_free(rec as *mut std::ffi::c_void);
+                    }
+                    cur = next;
+                }
+                // rm.chunk aliases self.repo_chunk (freed below)
             }
             if !self.repo_chunk.is_null() {
+                if std::env::var_os("LR_DEBUG_FFI").is_some() {
+                    eprintln!("TRACE clear: freeing chunk {:p}", self.repo_chunk);
+                }
                 crate::glib_ffi::g_string_chunk_free(self.repo_chunk);
                 self.repo_chunk = std::ptr::null_mut();
+            }
+            if std::env::var_os("LR_DEBUG_FFI").is_some() {
+                eprintln!("TRACE clear: done");
             }
         }
         self.core = Default::default();

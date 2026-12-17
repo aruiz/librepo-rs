@@ -5,6 +5,9 @@ Rust. librepo is the library DNF uses to download repository metadata and
 packages. This one builds a `librepo.so.0` you can swap in for the
 original.
 
+It has been tried with DNF 4.14 on
+Rocky Linux 9.
+
 ## Building
 
 You need Rust 1.88, meson, a C compiler, pkg-config, binutils, the GLib

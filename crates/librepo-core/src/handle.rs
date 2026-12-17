@@ -324,12 +324,16 @@ pub struct Handle {
     pub user_cb: Option<*mut c_void>, // LrProgressCb as raw ptr (ABI layer)
     pub user_data: *mut c_void,
     pub hmfcb: Option<*mut c_void>, // LrHandleMirrorFailureCb
-    /// Rust-side progress callback (wraps the ABI callback).
-    pub progress_closure:
-        Option<Rc<RefCell<dyn FnMut(f64, f64) -> crate::handle::CbReturn>>>,
-    /// Rust-side handle-mirror-failure callback (msg, url, metadata).
-    pub hmf_closure:
-        Option<Rc<RefCell<dyn FnMut(String, String, String) -> crate::handle::CbReturn>>>,
+    /// Rust-side progress callback (wraps the ABI callback); the first
+    /// argument is the user data pointer (LRO_PROGRESSDATA).
+    pub progress_closure: Option<
+        Rc<RefCell<dyn FnMut(*mut std::ffi::c_void, f64, f64) -> crate::handle::CbReturn>>,
+    >,
+    /// Rust-side handle-mirror-failure callback
+    /// (data, msg, url, metadata).
+    pub hmf_closure: Option<
+        Rc<RefCell<dyn FnMut(*mut std::ffi::c_void, String, String, String) -> crate::handle::CbReturn>>,
+    >,
     pub ignoremissing: bool,
     pub interruptible: bool,
     pub yumdlist: Option<Vec<String>>,

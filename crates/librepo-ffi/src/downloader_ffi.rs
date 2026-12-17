@@ -491,6 +491,11 @@ unsafe fn packagetarget_new_impl(
         let dest_s = cstr_opt(dest);
         let checksum_s = cstr_opt(checksum);
         let base_s = cstr_opt(base_url);
+        if std::env::var_os("LR_DEBUG_FFI").is_some() {
+            let state = unsafe { handle_state(handle) };
+            let mirrors = state.map(|s| s.borrow().internal_mirrorlist.len()).unwrap_or(usize::MAX);
+            eprintln!("TRACE lr_packagetarget_new_v3: handle={:p} mirrors={} base={:?} rel={}", handle, mirrors, base_s, rel);
+        }
 
         if rel.is_empty() && base_s.is_none() {
             return Err(LrError::new(LrRc::BadFuncArg, "No relative URL specified"));
@@ -638,38 +643,99 @@ pub unsafe extern "C" fn lr_download_packages(
             return Ok(());
         }
 
+        if std::env::var_os("LR_DEBUG_FFI").is_some() {
+            eprintln!("TRACE lr_download_packages: {} targets", ctargets.len());
+        }
         let mut dl_targets: Vec<CoreTarget> = Vec::new();
         let mut infos: Vec<(*mut LrPackageTarget, bool)> = Vec::new(); // (ptr, skipped)
         for pt in &ctargets {
             unsafe {
                 let p = &mut **pt;
-                // Already downloaded when resume + checksum match
-                if p.resume != 0
-                    && !p.checksum.is_null()
-                    && p.checksum_type != ChecksumType::Unknown.code()
-                {
-                    if let Some(lp) = cstr_opt(p.local_path) {
-                        if let Ok(file) = std::fs::File::open(&lp) {
-                            if let Some(cty) = ChecksumType::from_code(p.checksum_type as u32) {
-                                if let Ok((m, _)) = librepo_core::checksum::checksum_fd_compare(
-                                    cty, file, &cstr(p.checksum), !transient,
-                                ) {
-                                    if m {
-                                        p.err = chunk_insert(p.chunk, "File already downloaded");
-                                        infos.push((*pt, true));
-                                        continue;
-                                    }
+
+                // Reset output attributes
+                p.local_path = std::ptr::null_mut();
+                p.err = std::ptr::null_mut();
+
+                // Prepare the handle's mirrorlist
+                if !p.handle.is_null() {
+                    if let Some(hrc) = core_handle_rc_of(p.handle) {
+                        librepo_core::yum::prepare_internal_mirrorlist(&hrc, false)?;
+                    }
+                }
+
+                // Compute the destination filename
+                let rel = cstr(p.relative_url);
+                let unescaped = uri_unescape(&rel);
+                let basename = unescaped.rsplit('/').next().unwrap_or(&unescaped);
+                let local_path: String = match cstr_opt(p.dest) {
+                    Some(dest) => {
+                        if std::fs::metadata(&dest)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false)
+                        {
+                            librepo_core::util::pathconcat(&[&dest, basename])
+                        } else {
+                            dest
+                        }
+                    }
+                    None => basename.to_string(),
+                };
+                p.local_path = chunk_insert(p.chunk, &local_path);
+
+                // Resume logic
+                let mut doresume = p.resume != 0;
+                let mut realsize: i64 = -1;
+                if doresume && std::fs::metadata(&local_path).is_ok() && p.expectedsize > 0 {
+                    match std::fs::metadata(&local_path) {
+                        Ok(m) => {
+                            realsize = m.len() as i64;
+                            if p.expectedsize < realsize {
+                                doresume = false;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                // Already-downloaded
+                if doresume && realsize != -1 && realsize == p.expectedsize {
+                    let mut already = false;
+                    if !p.checksum.is_null()
+                        && p.checksum_type != ChecksumType::Unknown.code()
+                    {
+                        if let Some(cty) = ChecksumType::from_code(p.checksum_type as u32) {
+                            if let Ok(file) = std::fs::File::open(&local_path) {
+                                if let Ok((m, _)) =
+                                    librepo_core::checksum::checksum_fd_compare(
+                                        cty, file, &cstr(p.checksum), !transient,
+                                    )
+                                {
+                                    already = m;
                                 }
                             }
                         }
+                    } else {
+                        // No checksum known: size matches => assume done
+                        already = true;
+                    }
+                    if already {
+                        p.err = chunk_insert(p.chunk, "File already downloaded");
+                        if let Some(f) = p.endcb {
+                            f(p.cbdata,
+                              librepo_core::downloader::TransferStatus::AlreadyExists as c_int,
+                              crate::error::static_cstr("Already downloaded") as *const c_char);
+                        }
+                        infos.push((*pt, true));
+                        continue;
                     }
                 }
+
                 let mut spec = TargetSpec {
-                    path: cstr(p.relative_url),
+                    path: rel,
                     baseurl: cstr_opt(p.base_url),
-                    fn_: cstr_opt(p.local_path),
+                    fn_: Some(local_path),
                     expectedsize: p.expectedsize,
-                    resume: p.resume != 0,
+                    resume: doresume,
                     byterangestart: p.byterangestart,
                     byterangeend: p.byterangeend,
                     ..Default::default()
@@ -953,4 +1019,31 @@ pub unsafe extern "C" fn lr_download_metadata(
         }
         Ok(())
     })
+}
+
+/// Like `g_uri_unescape_string(url, "")`, for the package basename.
+fn uri_unescape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

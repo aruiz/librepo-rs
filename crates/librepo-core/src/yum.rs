@@ -157,9 +157,15 @@ pub fn download_url(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> Lr
         let mut h = handle_rc.borrow_mut();
         h.onetimeflag_apply = true;
     }
+    let (progresscb, mirrorfailurecb) = {
+        let h = handle_rc.borrow();
+        handle_callbacks_for(&h, "")
+    };
     let spec = TargetSpec {
         path: url.to_string(),
         fd,
+        progresscb,
+        mirrorfailurecb,
         ..Default::default()
     };
     let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
@@ -545,6 +551,31 @@ fn prepare_metalink_source(
     Ok(())
 }
 
+/// Build (progresscb, mirrorfailurecb) closures from the handle's
+/// registered callbacks, tagged with a metadata name.
+fn handle_callbacks_for(
+    handle: &Handle,
+    metadata: &str,
+) -> (
+    Option<Box<dyn FnMut(f64, f64) -> crate::handle::CbReturn>>,
+    Option<Box<dyn FnMut(&str, &str) -> crate::handle::CbReturn>>,
+) {
+    use crate::handle::CbReturn;
+    let user_data = handle.user_data;
+    let progresscb = handle.progress_closure.clone().map(|cb| {
+        Box::new(move |total: f64, now: f64| -> CbReturn {
+            (cb.borrow_mut())(user_data, total, now)
+        }) as Box<dyn FnMut(f64, f64) -> CbReturn>
+    });
+    let mirrorfailurecb = handle.hmf_closure.clone().map(|cb| {
+        let metadata = metadata.to_string();
+        Box::new(move |msg: &str, url: &str| -> CbReturn {
+            (cb.borrow_mut())(user_data, msg.to_string(), url.to_string(), metadata.clone())
+        }) as Box<dyn FnMut(&str, &str) -> CbReturn>
+    });
+    (progresscb, mirrorfailurecb)
+}
+
 // ---------------------------------------------------------------------------
 // Record filtering
 // ---------------------------------------------------------------------------
@@ -857,11 +888,17 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
         let fd = file.as_raw_fd();
         std::mem::forget(file);
 
+        let (progresscb, mirrorfailurecb) = {
+            let h = handle_rc.borrow();
+            handle_callbacks_for(&h, "repomd.xml")
+        };
         let spec = TargetSpec {
             path: "repodata/repomd.xml".to_string(),
             fd,
             checksums,
             no_cache: true,
+            progresscb,
+            mirrorfailurecb,
             ..Default::default()
         };
         let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
@@ -1019,11 +1056,17 @@ fn download_repo_metadata(
                 }
             }
 
+            let (progresscb, mirrorfailurecb) = {
+                let h = handle_rc.borrow();
+                handle_callbacks_for(&h, &record.type_)
+            };
             let spec = TargetSpec {
                 path: href,
                 baseurl: record.location_base.clone(),
                 fn_: Some(dest.clone()),
                 checksums,
+                progresscb,
+                mirrorfailurecb,
                 ..Default::default()
             };
             target_info.push((record.type_.clone(), dest));
