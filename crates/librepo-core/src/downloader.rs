@@ -19,11 +19,11 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::rc::Rc;
 
 use crate::checksum::{clear_file_cache, compare_file_digest, ChecksumCtx, ChecksumType};
-use crate::rcodes::{LrError, LrResult, LrRc};
 use crate::curl::*;
 pub use crate::handle::CbReturn;
 use crate::handle::Handle;
 use crate::lrmirrorlist::{detect_protocol, InternalMirror, Protocol};
+use crate::rcodes::{LrError, LrRc, LrResult};
 
 use crate::util::{is_local_path, pathconcat};
 
@@ -647,7 +647,11 @@ impl<'t, 'a> Batch<'t, 'a> {
                 let full = pathconcat(&[&mirror_url, &t.spec.path]);
 
                 // LRO_OFFLINE: remote URLs are ignored
-                let offline = self.handles.get(&handle_id).map(|h| h.offline).unwrap_or(false);
+                let offline = self
+                    .handles
+                    .get(&handle_id)
+                    .map(|h| h.offline)
+                    .unwrap_or(false);
                 if offline && !is_local_path(&full) {
                     self.targets[idx].phase = Phase::Failed;
                     let msg = format!("Offline mode: remote url: {}", full);
@@ -661,7 +665,8 @@ impl<'t, 'a> Batch<'t, 'a> {
                     return Ok(true);
                 }
 
-                self.prepare_transfer(idx, Some(mirror_id), full).map(|()| true)
+                self.prepare_transfer(idx, Some(mirror_id), full)
+                    .map(|()| true)
             }
             Ok(None) => Ok(false),
             Err(()) => {
@@ -839,7 +844,7 @@ impl<'t, 'a> Batch<'t, 'a> {
                 // Seek the stream to the resume offset
                 if let Some(f) = file.as_mut() {
                     let _ = f.seek(SeekFrom::Start(
-                        self.targets[idx].original_offset.max(0) as u64,
+                        self.targets[idx].original_offset.max(0) as u64
                     ));
                 }
             }
@@ -948,8 +953,16 @@ impl<'t, 'a> Batch<'t, 'a> {
                 setopt_ptr(easy, CURLOPT_HTTPHEADER, slist as *mut c_void);
             }
 
-            setopt_ptr(easy, CURLOPT_ERRORBUFFER, ts.errbuf.as_mut_ptr() as *mut c_void);
-            setopt_ptr(easy, CURLOPT_WRITEDATA, &mut *ts as *mut TransferState as *mut c_void);
+            setopt_ptr(
+                easy,
+                CURLOPT_ERRORBUFFER,
+                ts.errbuf.as_mut_ptr() as *mut c_void,
+            );
+            setopt_ptr(
+                easy,
+                CURLOPT_WRITEDATA,
+                &mut *ts as *mut TransferState as *mut c_void,
+            );
             setopt_ptr(easy, CURLOPT_WRITEFUNCTION, write_cb as *mut c_void);
 
             if has_progress {
@@ -969,7 +982,11 @@ impl<'t, 'a> Batch<'t, 'a> {
                     &mut *ts as *mut TransferState as *mut c_void,
                 );
             }
-            setopt_ptr(easy, CURLOPT_PRIVATE, &mut *ts as *mut TransferState as *mut c_void);
+            setopt_ptr(
+                easy,
+                CURLOPT_PRIVATE,
+                &mut *ts as *mut TransferState as *mut c_void,
+            );
 
             let rc = curl_multi_add_handle(self.multi, easy);
             if rc != CURLM_OK {
@@ -990,9 +1007,8 @@ impl<'t, 'a> Batch<'t, 'a> {
             if let Some(hb) = self.handles.get_mut(&handle_id) {
                 if let Some(m) = hb.mirrors.iter_mut().find(|m| m.id == mid) {
                     m.running_transfers += 1;
-                    m.max_tried_parallel_connections = m
-                        .max_tried_parallel_connections
-                        .max(m.running_transfers);
+                    m.max_tried_parallel_connections =
+                        m.max_tried_parallel_connections.max(m.running_transfers);
                 }
             }
         }
@@ -1068,7 +1084,43 @@ impl<'t, 'a> Batch<'t, 'a> {
         drop(ts);
         self.redistribute_speed(handle_id, -1);
 
-        // Mirror statistics + tried_mirrors
+        let mut transfer_err = transfer_err;
+        if transfer_err.is_none() {
+            if let Some(f) = &mut file {
+                let _ = f.flush();
+                remove_librepo_xattr(raw_fd);
+                clear_file_cache(f);
+            }
+            // Apply the final timestamp before publishing a cached digest.
+            if self
+                .handles
+                .get(&handle_id)
+                .map(|h| h.preservetime)
+                .unwrap_or(false)
+            {
+                if let Some(ft) = remote_filetime {
+                    if ft >= 0 && raw_fd >= 0 {
+                        let times = [
+                            libc::timeval {
+                                tv_sec: ft as libc::time_t,
+                                tv_usec: 0,
+                            },
+                            libc::timeval {
+                                tv_sec: ft as libc::time_t,
+                                tv_usec: 0,
+                            },
+                        ];
+                        unsafe {
+                            libc::futimes(raw_fd, times.as_ptr());
+                        }
+                    }
+                }
+            }
+            transfer_err = self.verify_checksums(idx, file.as_ref(), chk_ctx).err();
+        }
+
+        // A completed HTTP transfer with invalid bytes must count against the
+        // mirror's retry budget, not keep it eligible as a successful mirror.
         let success = transfer_err.is_none();
         if let Some(mid) = mirror_id {
             if let Some(hb) = self.handles.get_mut(&handle_id) {
@@ -1104,61 +1156,26 @@ impl<'t, 'a> Batch<'t, 'a> {
             self.targets[idx].cb_return_code = ts_cbrc;
         }
 
-        let mut transfer_err = transfer_err;
-        if transfer_err.is_none() {
-            // ------- Success path -------
-            if let Some(f) = &mut file {
-                let _ = f.flush();
-                remove_librepo_xattr(raw_fd);
-                clear_file_cache(f);
+        if success {
+            self.targets[idx].phase = Phase::Finished;
+            let cb_rc = self.call_endcb(idx, TransferStatus::Successful, None);
+            self.targets[idx].rcode = LrRc::Ok;
+            self.targets[idx].err = None;
+            if let Some(mid) = mirror_id {
+                let url = self
+                    .handles
+                    .get(&handle_id)
+                    .and_then(|h| h.mirrors.iter().find(|m| m.id == mid))
+                    .map(|m| m.url.clone());
+                self.targets[idx].usedmirror = url;
             }
-            // preservetime (CURLINFO_FILETIME fetched above)
-            if self.handles.get(&handle_id).map(|h| h.preservetime).unwrap_or(false) {
-                if let Some(ft) = remote_filetime {
-                    if ft >= 0 && raw_fd >= 0 {
-                        let times = [
-                            libc::timeval {
-                                tv_sec: ft as libc::time_t,
-                                tv_usec: 0,
-                            },
-                            libc::timeval {
-                                tv_sec: ft as libc::time_t,
-                                tv_usec: 0,
-                            },
-                        ];
-                        unsafe {
-                            libc::futimes(raw_fd, times.as_ptr());
-                        }
-                    }
-                }
-            }
-
-            match self.verify_checksums(idx, file.as_ref(), chk_ctx) {
-                Ok(()) => {
-                    self.targets[idx].phase = Phase::Finished;
-                    let cb_rc = self.call_endcb(idx, TransferStatus::Successful, None);
-                    self.targets[idx].rcode = LrRc::Ok;
-                    self.targets[idx].err = None;
-                    if let Some(mid) = mirror_id {
-                        let url = self
-                            .handles
-                            .get(&handle_id)
-                            .and_then(|h| h.mirrors.iter().find(|m| m.id == mid))
-                            .map(|m| m.url.clone());
-                        self.targets[idx].usedmirror = url;
-                    }
-                    self.targets[idx].effectiveurl = effective_url.clone();
-                    if cb_rc == CbReturn::Error {
-                        self.targets[idx].cb_return_code = CbReturn::Error;
-                        return Err(LrError::new(
-                            LrRc::CbInterrupted,
-                            "Interrupted by LR_CB_ERROR from end callback",
-                        ));
-                    }
-                }
-                Err(e) => {
-                    transfer_err = Some(e);
-                }
+            self.targets[idx].effectiveurl = effective_url.clone();
+            if cb_rc == CbReturn::Error {
+                self.targets[idx].cb_return_code = CbReturn::Error;
+                return Err(LrError::new(
+                    LrRc::CbInterrupted,
+                    "Interrupted by LR_CB_ERROR from end callback",
+                ));
             }
         }
 
@@ -1191,8 +1208,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             // parallel limit and give it another chance.
             if !fatal_err && serious {
                 if let Some(mid) = mirror_id {
-                    let target_has_running =
-                        self.running.iter().any(|t| t.mirror_id == Some(mid));
+                    let target_has_running = self.running.iter().any(|t| t.mirror_id == Some(mid));
                     if let Some(hb) = self.handles.get_mut(&handle_id) {
                         if let Some(m) = hb.mirrors.iter_mut().find(|m| m.id == mid) {
                             let overloaded = target_has_running
@@ -1504,7 +1520,10 @@ fn open_target_file(spec: &TargetSpec) -> LrResult<(Option<std::fs::File>, bool)
             .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open \"{}\": {}", fn_, e)))?;
         Ok((Some(file), false))
     } else {
-        Err(LrError::new(LrRc::BadFuncArg, "No target file/fd specified"))
+        Err(LrError::new(
+            LrRc::BadFuncArg,
+            "No target file/fd specified",
+        ))
     }
 }
 
@@ -1664,8 +1683,7 @@ mod tests {
                 fn_: Some(dst.to_str().unwrap().to_string()),
                 checksums: vec![(
                     ChecksumType::Sha256,
-                    "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
-                        .to_string(),
+                    "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589".to_string(),
                 )],
                 ..Default::default()
             },

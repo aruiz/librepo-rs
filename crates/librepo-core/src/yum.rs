@@ -1804,6 +1804,38 @@ mod tests {
         }
 
         #[test]
+        fn failed_record_checksum_exhausts_mirror_without_discarding_peer() {
+            let server = Server::start();
+            let [bad, peer] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let handles = [
+                server.handle(bad.path(), "/bad", &["baddigest"], 2, 2),
+                server.handle(peer.path(), "/peer", &["a"], 2, 2),
+            ];
+            let failures = Rc::new(Cell::new(0));
+            let seen = Rc::clone(&failures);
+            handles[0].borrow_mut().hmf_closure = Some(Rc::new(RefCell::new(
+                move |_, _: String, _: String, _: String| {
+                    seen.set(seen.get() + 1);
+                    // A broken retry budget must fail this test without hanging it.
+                    if seen.get() > 4 {
+                        CbReturn::Error
+                    } else {
+                        CbReturn::Ok
+                    }
+                },
+            )));
+            let (schedule, results) = run(&handles, true).unwrap();
+            assert_eq!(schedule, Schedule::Shared);
+            assert_eq!(failures.get(), 2);
+            assert!(results[0].error.is_some());
+            assert!(results[1].error.is_none());
+            assert_eq!(
+                std::fs::read_to_string(peer.path().join("repodata/a")).unwrap(),
+                BODY
+            );
+        }
+
+        #[test]
         fn failed_record_mirror_retries_without_discarding_peer() {
             let server = Server::start();
             let [a, b] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
