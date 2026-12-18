@@ -82,43 +82,48 @@ where
             p = cur;
         }
 
-        let mut i = cur + 1; // past '$'
-        let bracket = i < url.len() && url[i] == b'{';
-        if bracket {
-            i += 1;
-        }
-        let name_start = i;
-        while i < url.len()
-            && (url[i].is_ascii_alphanumeric()
-                || (url[i] == b'_' && i + 1 < url.len() && url[i + 1].is_ascii_alphanumeric()))
-        {
-            i += 1;
-        }
-
-        // Try to substitute; if no variable matches, keep scanning from the
-        // end of the attempted name but leave `p` at the '$' so the literal
-        // text is preserved in the output.
-        let mut substituted = false;
-        if i != name_start && (!bracket || (i < url.len() && url[i] == b'}')) {
-            let name = &url[name_start..i];
-            if let Some((_, val)) = vars.clone().find(|(k, _)| *k == name) {
-                if bracket {
-                    i += 1;
-                }
+        // Try to substitute; on no match keep scanning from the end of the
+        // attempted name but leave `p` at the '$' so the literal text is
+        // preserved in the output.
+        let (name, bracket, i) = scan_variable(url, cur);
+        match name.and_then(|name| vars.clone().find(|(k, _)| *k == name)) {
+            Some((_, val)) => {
+                // A matched bracketed name consumes its closing '}'.
+                let end = if bracket { i + 1 } else { i };
                 out.extend_from_slice(val);
-                cur = i;
-                p = i;
-                substituted = true;
+                cur = end;
+                p = end;
             }
-        }
-        if !substituted {
-            cur = if i > cur + 1 { i } else { cur + 1 };
+            None => cur = i.max(cur + 1),
         }
     }
 
     if p < url.len() {
         out.extend_from_slice(&url[p..]);
     }
+}
+
+/// Scan the variable name introduced by the '$' at `dollar`: the name
+/// when it is well-formed (non-empty, and closed when `${...}`-bracketed),
+/// whether it was bracketed, and the index just past the name (before any
+/// closing brace).  The index is returned for malformed attempts too, so
+/// scanning can resume after them.
+fn scan_variable(url: &[u8], dollar: usize) -> (Option<&[u8]>, bool, usize) {
+    let mut i = dollar + 1; // past '$'
+    let bracket = i < url.len() && url[i] == b'{';
+    if bracket {
+        i += 1;
+    }
+    let name_start = i;
+    while i < url.len()
+        && (url[i].is_ascii_alphanumeric()
+            || (url[i] == b'_' && i + 1 < url.len() && url[i + 1].is_ascii_alphanumeric()))
+    {
+        i += 1;
+    }
+    let name =
+        (i != name_start && (!bracket || (i < url.len() && url[i] == b'}'))).then(|| &url[name_start..i]);
+    (name, bracket, i)
 }
 
 #[cfg(test)]
@@ -178,5 +183,17 @@ mod tests {
         let mut out = Vec::new();
         url_substitute_into(&mut out, b"\xfe/$a/${a}/$b", vars.iter().copied());
         assert_eq!(out, b"\xfe/\xff1/\xff1/$b");
+    }
+
+    #[test]
+    fn failed_attempts_keep_literal_text() {
+        let l = vars(&[("a", "X")]);
+        // Unclosed bracket: no lookup, literal preserved
+        assert_eq!(url_substitute("${a", &l), "${a");
+        assert_eq!(url_substitute("${}", &l), "${}");
+        assert_eq!(url_substitute("$", &l), "$");
+        assert_eq!(url_substitute("a$", &l), "a$");
+        // A matched bracket consumes its closing brace
+        assert_eq!(url_substitute("${a}", &l), "X");
     }
 }

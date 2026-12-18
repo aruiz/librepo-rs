@@ -182,6 +182,36 @@ pub unsafe extern "C" fn lr_gpg_key_get_subkeys(key: *const LrGpgKey) -> *const 
     unsafe { (*key).subkeys }
 }
 
+/// Free a NULL-terminated array of individually g_malloc'ed strings, then
+/// the array itself.
+unsafe fn free_cstr_array(arr: *mut *mut c_char) {
+    unsafe {
+        let mut p = arr;
+        while !(*p).is_null() {
+            glib_ffi::g_free(*p as *mut c_void);
+            p = p.add(1);
+        }
+        glib_ffi::g_free(arr as *mut c_void);
+    }
+}
+
+/// Free the per-subkey strings of a has_next-terminated subkey array, then
+/// the array itself: the subkey structs form ONE allocation.
+unsafe fn free_gpg_subkey_array(arr: *mut LrGpgSubkey) {
+    unsafe {
+        let mut s = arr;
+        loop {
+            glib_ffi::g_free((*s).id as *mut c_void);
+            glib_ffi::g_free((*s).fingerprint as *mut c_void);
+            if (*s).has_next == 0 {
+                break;
+            }
+            s = s.add(1);
+        }
+        glib_ffi::g_free(arr as *mut c_void);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_keys_free(key_array: *mut LrGpgKey) {
     if key_array.is_null() {
@@ -192,30 +222,11 @@ pub unsafe extern "C" fn lr_gpg_keys_free(key_array: *mut LrGpgKey) {
         let mut cur = key_array;
         loop {
             let k = &mut *cur;
-            // free uids
             if !k.uids.is_null() {
-                let mut u = k.uids;
-                while !(*u).is_null() {
-                    glib_ffi::g_free(*u as *mut c_void);
-                    u = u.add(1);
-                }
-                // free the array itself
-                glib_ffi::g_free(k.uids as *mut c_void);
+                free_cstr_array(k.uids);
             }
-            // free subkeys: strings are individual allocations; the
-            // subkey structs form ONE array freed below.
             if !k.subkeys.is_null() {
-                let mut s = k.subkeys;
-                loop {
-                    glib_ffi::g_free((*s).id as *mut c_void);
-                    glib_ffi::g_free((*s).fingerprint as *mut c_void);
-                    let last = (*s).has_next == 0;
-                    if last {
-                        break;
-                    }
-                    s = s.add(1);
-                }
-                glib_ffi::g_free(k.subkeys as *mut c_void);
+                free_gpg_subkey_array(k.subkeys);
             }
             if !k.raw_key.is_null() {
                 glib_ffi::g_free(k.raw_key as *mut c_void);
@@ -325,13 +336,9 @@ pub unsafe extern "C" fn lr_fastestmirror(
     let domain = rcodes_ffi::lr_fastestmirror_error_quark();
     guard_bool(err, domain, || {
         let inlist: Vec<String> = unsafe {
-            let mut v = Vec::new();
-            let mut cur = *list;
-            while !cur.is_null() {
-                v.push(cstr((*cur).data as *const c_char));
-                cur = (*cur).next;
-            }
-            v
+            glib_ffi::gslist_iter(*list)
+                .map(|data| cstr(data as *const c_char))
+                .collect()
         };
         let core_rc = unsafe { crate::handle_ffi::core_handle_rc_of(handle) };
         let borrow = core_rc.as_ref().map(|rc| rc.borrow());
@@ -378,13 +385,9 @@ pub unsafe extern "C" fn lr_fastestmirror_detailed(
     let domain = rcodes_ffi::lr_fastestmirror_error_quark();
     guard_bool(err, domain, || {
         let urls: Vec<String> = unsafe {
-            let mut v = Vec::new();
-            let mut cur = inlist;
-            while !cur.is_null() {
-                v.push(cstr((*cur).data as *const c_char));
-                cur = (*cur).next;
-            }
-            v
+            glib_ffi::gslist_iter(inlist)
+                .map(|data| cstr(data as *const c_char))
+                .collect()
         };
         let core_rc = unsafe { crate::handle_ffi::core_handle_rc_of(handle) };
         let borrow = core_rc.as_ref().map(|rc| rc.borrow());

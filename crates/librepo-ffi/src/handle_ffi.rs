@@ -555,6 +555,40 @@ fn h_registry_put(_state: HandleState, view: *mut crate::targets::LrMetalink) {
     METALINK_VIEWS.with(|v| v.borrow_mut().push(view));
 }
 
+/// g_strdup of `s`; an interior NUL degrades to an empty string (the
+/// CString::new().unwrap_or_default() fallback it replaces).
+unsafe fn dup_str(s: &str) -> *mut c_char {
+    unsafe { glib_ffi::g_strdup(std::ffi::CString::new(s).unwrap_or_default().as_ptr()) }
+}
+
+fn dup_metalink_url(
+    u: &librepo_core::metalink::MetalinkUrl,
+) -> *mut crate::targets::LrMetalinkUrl {
+    unsafe {
+        let cu = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkUrl>())
+            as *mut crate::targets::LrMetalinkUrl;
+        (*cu).protocol = dup_str(&u.protocol);
+        (*cu).type_ = dup_str(&u.type_);
+        (*cu).location = dup_str(&u.location);
+        (*cu).preference = u.preference;
+        (*cu).url = dup_str(&u.url);
+        cu
+    }
+}
+
+fn dup_metalink_alternate(
+    a: &librepo_core::metalink::MetalinkAlternate,
+) -> *mut crate::targets::LrMetalinkAlternate {
+    unsafe {
+        let ca = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkAlternate>())
+            as *mut crate::targets::LrMetalinkAlternate;
+        (*ca).timestamp = a.timestamp;
+        (*ca).size = a.size;
+        (*ca).hashes = crate::parsers_ffi::hashes_to_slist(&a.hashes);
+        ca
+    }
+}
+
 fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targets::LrMetalink> {
     unsafe {
         let mut view = Box::new(crate::targets::LrMetalink {
@@ -565,64 +599,13 @@ fn build_metalink_view(ml: &librepo_core::metalink::Metalink) -> Box<crate::targ
             urls: std::ptr::null_mut(),
             alternates: std::ptr::null_mut(),
         });
-        view.filename = glib_ffi::g_strdup(
-            std::ffi::CString::new(ml.filename.clone()).unwrap_or_default().as_ptr(),
+        view.filename = dup_str(&ml.filename);
+        view.hashes = crate::parsers_ffi::hashes_to_slist(&ml.hashes);
+        view.urls =
+            glib_ffi::gslist_from_iter(ml.urls.iter().map(|u| dup_metalink_url(u).cast()));
+        view.alternates = glib_ffi::gslist_from_iter(
+            ml.alternates.iter().map(|a| dup_metalink_alternate(a).cast()),
         );
-        let mut hashes = glib_ffi::GsListBuilder::default();
-        for h in &ml.hashes {
-            let ch = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkHash>())
-                as *mut crate::targets::LrMetalinkHash;
-            (*ch).type_ = glib_ffi::g_strdup(
-                std::ffi::CString::new(h.type_.clone()).unwrap_or_default().as_ptr(),
-            );
-            (*ch).value = glib_ffi::g_strdup(
-                std::ffi::CString::new(h.value.clone()).unwrap_or_default().as_ptr(),
-            );
-            hashes.push(ch.cast());
-        }
-        view.hashes = hashes.finish();
-        let mut urls = glib_ffi::GsListBuilder::default();
-        for u in &ml.urls {
-            let cu = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkUrl>())
-                as *mut crate::targets::LrMetalinkUrl;
-            (*cu).protocol = glib_ffi::g_strdup(
-                std::ffi::CString::new(u.protocol.clone()).unwrap_or_default().as_ptr(),
-            );
-            (*cu).type_ = glib_ffi::g_strdup(
-                std::ffi::CString::new(u.type_.clone()).unwrap_or_default().as_ptr(),
-            );
-            (*cu).location = glib_ffi::g_strdup(
-                std::ffi::CString::new(u.location.clone()).unwrap_or_default().as_ptr(),
-            );
-            (*cu).preference = u.preference;
-            (*cu).url = glib_ffi::g_strdup(
-                std::ffi::CString::new(u.url.clone()).unwrap_or_default().as_ptr(),
-            );
-            urls.push(cu.cast());
-        }
-        view.urls = urls.finish();
-        let mut alternates = glib_ffi::GsListBuilder::default();
-        for a in &ml.alternates {
-            let ca = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkAlternate>())
-                as *mut crate::targets::LrMetalinkAlternate;
-            (*ca).timestamp = a.timestamp;
-            (*ca).size = a.size;
-            let mut ahashes = glib_ffi::GsListBuilder::default();
-            for h in &a.hashes {
-                let ch = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::LrMetalinkHash>())
-                    as *mut crate::targets::LrMetalinkHash;
-                (*ch).type_ = glib_ffi::g_strdup(
-                    std::ffi::CString::new(h.type_.clone()).unwrap_or_default().as_ptr(),
-                );
-                (*ch).value = glib_ffi::g_strdup(
-                    std::ffi::CString::new(h.value.clone()).unwrap_or_default().as_ptr(),
-                );
-                ahashes.push(ch.cast());
-            }
-            (*ca).hashes = ahashes.finish();
-            alternates.push(ca.cast());
-        }
-        view.alternates = alternates.finish();
         view
     }
 }
@@ -982,13 +965,11 @@ pub unsafe extern "C" fn lr_yum_repo_path(
     }
     let type_s = cstr(type_);
     unsafe {
-        let mut cur = (*repo).paths;
-        while !cur.is_null() {
-            let rp = (*cur).data as *mut LrYumRepoPath;
+        for data in glib_ffi::gslist_iter((*repo).paths) {
+            let rp = data as *mut LrYumRepoPath;
             if !rp.is_null() && cstr((*rp).type_) == type_s {
                 return (*rp).path;
             }
-            cur = (*cur).next;
         }
     }
     std::ptr::null()
@@ -1082,13 +1063,10 @@ pub unsafe fn core_yum_repo_of(repo: *mut LrYumRepo) -> yum::YumRepo {
         view.mirrorlist = cstr_opt((*repo).mirrorlist);
         view.metalink = cstr_opt((*repo).metalink);
         view.use_zchunk = (*repo).use_zchunk != 0;
-        let mut cur = (*repo).paths;
-        while !cur.is_null() {
-            let rp = (*cur).data as *mut LrYumRepoPath;
-            if !rp.is_null() {
+        for data in glib_ffi::gslist_iter((*repo).paths) {
+            if let Some(rp) = (data as *mut LrYumRepoPath).as_ref() {
                 view.update_path(&cstr((*rp).type_), &cstr((*rp).path));
             }
-            cur = (*cur).next;
         }
     }
     view

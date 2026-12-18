@@ -146,17 +146,14 @@ pub unsafe extern "C" fn lr_best_checksum(
     value: *mut *mut c_char,
 ) -> glib_ffi::gboolean {
     let mut hashes = Vec::new();
-    let mut cur = list;
     unsafe {
-        while !cur.is_null() {
-            let h = (*cur).data as *mut LrMetalinkHash;
-            if !h.is_null() {
+        for data in glib_ffi::gslist_iter(list) {
+            if let Some(h) = (data as *mut LrMetalinkHash).as_ref() {
                 hashes.push(librepo_core::metalink::MetalinkHash {
                     type_: cstr((*h).type_),
                     value: cstr((*h).value),
                 });
             }
-            cur = (*cur).next;
         }
     }
     match librepo_core::util::best_checksum(&hashes) {

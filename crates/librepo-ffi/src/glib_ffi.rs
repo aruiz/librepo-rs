@@ -264,6 +264,24 @@ impl GsListBuilder {
     }
 }
 
+/// Walk a possibly-null `GSList`, yielding each node's `data` payload in
+/// list order.  Read-only: neither frees nor unlinks nodes, so the list
+/// stays owned by the caller.
+pub fn gslist_iter(list: *mut GSList) -> impl Iterator<Item = *mut c_void> {
+    let mut cur = list;
+    std::iter::from_fn(move || {
+        let node = unsafe { cur.as_ref()? };
+        cur = node.next;
+        Some(node.data)
+    })
+}
+
+/// Collect a possibly-null `GSList`'s payloads into typed pointers.
+/// Null payloads are preserved as null pointers, matching a plain walk.
+pub fn gslist_collect<T>(list: *mut GSList) -> Vec<*mut T> {
+    gslist_iter(list).map(|data| data as *mut T).collect()
+}
+
 /// Build a GSList (append order) from pointers.
 pub fn gslist_from_iter(iter: impl Iterator<Item = *mut c_void>) -> *mut GSList {
     let mut list = GsListBuilder::default();

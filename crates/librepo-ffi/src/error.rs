@@ -177,15 +177,7 @@ pub unsafe fn strv_from_iter<'a>(
 
 /// Iterate a GSList yielding generic pointers.
 pub unsafe fn slist_iter(list: *const GSList) -> Vec<*mut c_void> {
-    let mut out = Vec::new();
-    let mut cur = list;
-    while !cur.is_null() {
-        unsafe {
-            out.push((*cur).data);
-            cur = (*cur).next;
-        }
-    }
-    out
+    glib_ffi::gslist_iter(list as *mut GSList).collect()
 }
 
 pub unsafe fn slist_len(list: *const GSList) -> usize {

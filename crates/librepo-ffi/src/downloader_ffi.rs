@@ -124,21 +124,21 @@ pub unsafe extern "C" fn lr_downloadtarget_free(target: *mut LrDownloadTarget) {
     }
     unsafe {
         let t = &mut *target;
-        let mut cur = t.checksums;
-        while !cur.is_null() {
-            let c = (*cur).data as *mut LrDownloadTargetChecksum;
-            if !c.is_null() {
-                glib_ffi::g_free((*c).value as *mut c_void);
-                glib_ffi::g_free(c as *mut c_void);
-            }
-            let next = (*cur).next;
-            glib_ffi::g_slist_free_1(cur);
-            cur = next;
-        }
+        glib_ffi::g_slist_free_full(t.checksums, Some(free_checksum_node));
         if !t.chunk.is_null() {
             glib_ffi::g_string_chunk_free(t.chunk);
         }
         glib_ffi::g_free(target as *mut c_void);
+    }
+}
+
+unsafe extern "C" fn free_checksum_node(p: *mut c_void) {
+    unsafe {
+        let c = p as *mut LrDownloadTargetChecksum;
+        if !c.is_null() {
+            glib_ffi::g_free((*c).value as *mut c_void);
+            glib_ffi::g_free(c as *mut c_void);
+        }
     }
 }
 
@@ -152,16 +152,14 @@ unsafe fn build_core_target(
 ) -> CoreTarget<'static> {
     unsafe {
         let mut checksums = Vec::new();
-        let mut cur = t.checksums;
-        while !cur.is_null() {
-            let c = (*cur).data as *mut LrDownloadTargetChecksum;
+        for data in glib_ffi::gslist_iter(t.checksums) {
+            let c = data as *mut LrDownloadTargetChecksum;
             if !c.is_null() && !(*c).value.is_null() {
                 match ChecksumType::from_code((*c).type_ as u32) {
                     Some(cty) => checksums.push((cty, cstr((*c).value))),
                     None => checksums.push((ChecksumType::Unknown, cstr((*c).value))),
                 }
             }
-            cur = (*cur).next;
         }
 
         let cbdata = t.cbdata;
@@ -296,15 +294,7 @@ unsafe fn download_impl(
     persist_checksum_cache: bool,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let ctargets: Vec<*mut LrDownloadTarget> = unsafe {
-        let mut v = Vec::new();
-        let mut cur = targets_list;
-        while !cur.is_null() {
-            v.push((*cur).data as *mut LrDownloadTarget);
-            cur = (*cur).next;
-        }
-        v
-    };
+    let ctargets: Vec<*mut LrDownloadTarget> = glib_ffi::gslist_collect(targets_list);
     if ctargets.is_empty() {
         return 1;
     }
@@ -392,15 +382,7 @@ pub unsafe extern "C" fn lr_download_single_cb(
     mfcb: LrMirrorFailureCb,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    let ctargets: Vec<*mut LrDownloadTarget> = unsafe {
-        let mut v = Vec::new();
-        let mut cur = targets;
-        while !cur.is_null() {
-            v.push((*cur).data as *mut LrDownloadTarget);
-            cur = (*cur).next;
-        }
-        v
-    };
+    let ctargets: Vec<*mut LrDownloadTarget> = glib_ffi::gslist_collect(targets);
     if ctargets.is_empty() {
         return 1;
     }
@@ -696,6 +678,36 @@ mod package_resume_tests {
     }
 }
 
+/// The "already downloaded" test: the resumed file's size matches and
+/// either no usable checksum is known or the file verifies against it.
+unsafe fn package_already_downloaded(
+    p: &LrPackageTarget,
+    local_path: &str,
+    transient: bool,
+    realsize: i64,
+) -> bool {
+    unsafe {
+        if p.checksum.is_null() || p.checksum_type == ChecksumType::Unknown.code() {
+            // No checksum known: size matches => assume done
+            return true;
+        }
+        let cty = match ChecksumType::from_code(p.checksum_type as u32) {
+            Some(cty) => cty,
+            None => return false,
+        };
+        let file = match std::fs::File::open(local_path) {
+            Ok(file) => file,
+            Err(_) => return false,
+        };
+        match librepo_core::checksum::checksum_package_preflight(
+            cty, file, &cstr(p.checksum), transient, realsize,
+        ) {
+            Ok(matches) => matches,
+            Err(_) => false,
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_packages(
     targets: *mut GSList,
@@ -705,15 +717,7 @@ pub unsafe extern "C" fn lr_download_packages(
     let failfast = flags & 1 != 0; // LR_PACKAGEDOWNLOAD_FAILFAST
     let transient = flags & 2 != 0; // LR_PACKAGEDOWNLOAD_TRANSIENT
     guard_bool(err, package_domain(), || {
-        let ctargets: Vec<*mut LrPackageTarget> = unsafe {
-            let mut v = Vec::new();
-            let mut cur = targets;
-            while !cur.is_null() {
-                v.push((*cur).data as *mut LrPackageTarget);
-                cur = (*cur).next;
-            }
-            v
-        };
+        let ctargets: Vec<*mut LrPackageTarget> = glib_ffi::gslist_collect(targets);
         if ctargets.is_empty() {
             return Ok(());
         }
@@ -751,36 +755,19 @@ pub unsafe extern "C" fn lr_download_packages(
                 p.local_path = chunk_insert(p.chunk, &local_path);
 
                 // Already-downloaded
-                if doresume && realsize != -1 && realsize == p.expectedsize {
-                    let mut already = false;
-                    if !p.checksum.is_null()
-                        && p.checksum_type != ChecksumType::Unknown.code()
-                    {
-                        if let Some(cty) = ChecksumType::from_code(p.checksum_type as u32) {
-                            if let Ok(file) = std::fs::File::open(&local_path) {
-                                if let Ok(m) =
-                                    librepo_core::checksum::checksum_package_preflight(
-                                        cty, file, &cstr(p.checksum), transient, realsize,
-                                    )
-                                {
-                                    already = m;
-                                }
-                            }
-                        }
-                    } else {
-                        // No checksum known: size matches => assume done
-                        already = true;
+                if doresume
+                    && realsize != -1
+                    && realsize == p.expectedsize
+                    && package_already_downloaded(p, &local_path, transient, realsize)
+                {
+                    p.err = chunk_insert(p.chunk, "File already downloaded");
+                    if let Some(f) = p.endcb {
+                        f(p.cbdata,
+                          librepo_core::downloader::TransferStatus::AlreadyExists as c_int,
+                          crate::error::static_cstr("Already downloaded") as *const c_char);
                     }
-                    if already {
-                        p.err = chunk_insert(p.chunk, "File already downloaded");
-                        if let Some(f) = p.endcb {
-                            f(p.cbdata,
-                              librepo_core::downloader::TransferStatus::AlreadyExists as c_int,
-                              crate::error::static_cstr("Already downloaded") as *const c_char);
-                        }
-                        infos.push((*pt, true));
-                        continue;
-                    }
+                    infos.push((*pt, true));
+                    continue;
                 }
 
                 let mut spec = TargetSpec {
@@ -867,53 +854,44 @@ pub unsafe extern "C" fn lr_check_packages(
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
     guard_bool(err, package_domain(), || {
-        let mut cur = targets;
-        unsafe {
-            while !cur.is_null() {
-                let p = (*cur).data as *mut LrPackageTarget;
-                if !p.is_null() {
-                    let t = &mut *p;
-                    if t.local_path.is_null() {
-                        t.err = chunk_insert(t.chunk, "No local path");
-                    } else {
-                        match std::fs::File::open(cstr(t.local_path)) {
-                            Err(_) => {
-                                t.err = chunk_insert(t.chunk, "File doesn't exist");
-                            }
-                            Ok(file) => {
-                                if !t.checksum.is_null() {
-                                    if let Some(cty) =
-                                        ChecksumType::from_code(t.checksum_type as u32)
-                                    {
-                                        match librepo_core::checksum::checksum_fd_compare(
-                                            cty, file, &cstr(t.checksum), true,
-                                        ) {
-                                            Ok((m, _)) if m => {
-                                                t.err = std::ptr::null_mut();
-                                            }
-                                            Ok(_) => {
-                                                t.err =
-                                                    chunk_insert(t.chunk, "Checksum doesn't match");
-                                            }
-                                            Err(e) => {
-                                                t.err = chunk_insert(t.chunk, &e.msg);
-                                            }
-                                        }
-                                    } else {
-                                        t.err = std::ptr::null_mut();
-                                    }
-                                } else {
-                                    t.err = std::ptr::null_mut();
-                                }
-                            }
-                        }
-                    }
-                }
-                cur = (*cur).next;
+        for data in glib_ffi::gslist_iter(targets) {
+            if let Some(t) = (data as *mut LrPackageTarget).as_mut() {
+                unsafe { check_package_target(t) };
             }
         }
         Ok(())
     })
+}
+
+/// Verify one downloaded package target in place, recording the outcome in
+/// `t.err` (a chunk-allocated message, or NULL when the file checks out).
+unsafe fn check_package_target(t: &mut LrPackageTarget) {
+    unsafe {
+        if t.local_path.is_null() {
+            t.err = chunk_insert(t.chunk, "No local path");
+            return;
+        }
+        let file = match std::fs::File::open(cstr(t.local_path)) {
+            Ok(file) => file,
+            Err(_) => {
+                t.err = chunk_insert(t.chunk, "File doesn't exist");
+                return;
+            }
+        };
+        t.err = match ChecksumType::from_code(t.checksum_type as u32) {
+            Some(cty) if !t.checksum.is_null() => {
+                match librepo_core::checksum::checksum_fd_compare(
+                    cty, file, &cstr(t.checksum), true,
+                ) {
+                    Ok((true, _)) => std::ptr::null_mut(),
+                    Ok(_) => chunk_insert(t.chunk, "Checksum doesn't match"),
+                    Err(e) => chunk_insert(t.chunk, &e.msg),
+                }
+            }
+            // Unknown checksum type or no checksum: nothing to verify.
+            _ => std::ptr::null_mut(),
+        };
+    }
 }
 
 #[no_mangle]
@@ -1342,15 +1320,7 @@ pub unsafe extern "C" fn lr_download_metadata(
     // the existing per-repo transfer engine.
     let domain = downloader_domain();
     guard_bool(err, domain, || {
-        let mtargets: Vec<*mut LrMetadataTarget> = unsafe {
-            let mut v = Vec::new();
-            let mut cur = targets;
-            while !cur.is_null() {
-                v.push((*cur).data as *mut LrMetadataTarget);
-                cur = (*cur).next;
-            }
-            v
-        };
+        let mtargets: Vec<*mut LrMetadataTarget> = glib_ffi::gslist_collect(targets);
         for mt in mtargets {
             unsafe {
                 if mt.is_null() || (*mt).handle.is_null() {

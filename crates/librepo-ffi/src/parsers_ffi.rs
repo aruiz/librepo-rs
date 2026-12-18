@@ -217,7 +217,7 @@ pub unsafe extern "C" fn lr_metalink_init() -> *mut LrMetalink {
     Box::into_raw(ml)
 }
 
-fn hashes_to_slist(hashes: &[MetalinkHash]) -> *mut GSList {
+pub(crate) fn hashes_to_slist(hashes: &[MetalinkHash]) -> *mut GSList {
     let mut list = glib_ffi::GsListBuilder::default();
     unsafe {
         for h in hashes {
@@ -594,13 +594,11 @@ pub unsafe extern "C" fn lr_yum_repomd_get_record(
     }
     let type_s = cstr(type_);
     unsafe {
-        let mut cur = (*repomd).records;
-        while !cur.is_null() {
-            let rec = (*cur).data as *mut LrYumRepoMdRecord;
+        for data in glib_ffi::gslist_iter((*repomd).records) {
+            let rec = data as *mut LrYumRepoMdRecord;
             if !rec.is_null() && cstr((*rec).type_) == type_s {
                 return rec;
             }
-            cur = (*cur).next;
         }
     }
     std::ptr::null_mut()
@@ -620,15 +618,10 @@ pub unsafe extern "C" fn lr_yum_repomd_get_highest_timestamp(
         };
         let mut max_ts: i64 = -1;
         let mut count = 0;
-        unsafe {
-            let mut cur = rm.records;
-            while !cur.is_null() {
-                let rec = (*cur).data as *mut LrYumRepoMdRecord;
-                if !rec.is_null() {
-                    max_ts = max_ts.max((*rec).timestamp);
-                    count += 1;
-                }
-                cur = (*cur).next;
+        for data in glib_ffi::gslist_iter(rm.records) {
+            if let Some(rec) = (data as *mut LrYumRepoMdRecord).as_ref() {
+                max_ts = max_ts.max(rec.timestamp);
+                count += 1;
             }
         }
         if count == 0 {
@@ -683,14 +676,12 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_mirrorlist(
     let vars = urlvars_to_vec(urlvars);
     let mut suffix = glib_ffi::GsListBuilder::default();
     if !mirrorlist.is_null() {
-        let mut cur = (*mirrorlist).urls;
-        while !cur.is_null() {
-            let url = cstr((*cur).data as *const c_char);
+        for data in glib_ffi::gslist_iter((*mirrorlist).urls) {
+            let url = cstr(data as *const c_char);
             let im = librepo_core::lrmirrorlist::append_url(Vec::new(), &url, &vars);
             if let Some(m) = im.first() {
                 suffix.push(alloc_internal_mirror(m).cast());
             }
-            cur = (*cur).next;
         }
     }
     suffix.append_to(list)
@@ -724,19 +715,17 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_lrmirrorlist(
 ) -> *mut GSList {
     let mut suffix = glib_ffi::GsListBuilder::default();
     if !other.is_null() {
-        let mut cur = other;
-        unsafe {
-            while !cur.is_null() {
-                let im = (*cur).data as *mut LrInternalMirrorC;
-                if !im.is_null() && !(*im).url.is_null() {
-                    let new_im = glib_ffi::g_malloc0(std::mem::size_of::<LrInternalMirrorC>())
-                        as *mut LrInternalMirrorC;
+        for data in glib_ffi::gslist_iter(other) {
+            let im = data as *mut LrInternalMirrorC;
+            if !im.is_null() && unsafe { !(*im).url.is_null() } {
+                let new_im = glib_ffi::g_malloc0(std::mem::size_of::<LrInternalMirrorC>())
+                    as *mut LrInternalMirrorC;
+                unsafe {
                     (*new_im).url = strdup_rust(&cstr((*im).url));
                     (*new_im).preference = (*im).preference;
                     (*new_im).protocol = (*im).protocol;
-                    suffix.push(new_im.cast());
                 }
-                cur = (*cur).next;
+                suffix.push(new_im.cast());
             }
         }
     }
@@ -787,17 +776,14 @@ pub unsafe extern "C" fn lr_lrmirrorlist_free(list: *mut GSList) {
 
 fn urlvars_to_vec(list: *mut GSList) -> Vec<librepo_core::url_substitution::LrVar> {
     let mut vars = Vec::new();
-    let mut cur = list;
     unsafe {
-        while !cur.is_null() {
-            let lv = (*cur).data as *mut LrVar;
-            if !lv.is_null() {
+        for data in glib_ffi::gslist_iter(list) {
+            if let Some(lv) = (data as *mut LrVar).as_ref() {
                 vars.push(librepo_core::url_substitution::LrVar {
                     var: cstr((*lv).var),
                     val: cstr((*lv).val),
                 });
             }
-            cur = (*cur).next;
         }
     }
     vars
@@ -815,60 +801,47 @@ unsafe fn alloc_internal_mirror(
 }
 
 unsafe fn c_metalink_to_core(ml: *mut LrMetalink) -> librepo_core::metalink::Metalink {
+    let ml = unsafe { &*ml };
     let mut core = librepo_core::metalink::Metalink::default();
-    unsafe {
-        core.filename = cstr((*ml).filename);
-        core.timestamp = (*ml).timestamp;
-        core.size = (*ml).size;
-        let mut cur = (*ml).hashes;
-        while !cur.is_null() {
-            let h = (*cur).data as *mut LrMetalinkHash;
-            if !h.is_null() {
-                core.hashes.push(librepo_core::metalink::MetalinkHash {
-                    type_: cstr((*h).type_),
-                    value: cstr((*h).value),
-                });
-            }
-            cur = (*cur).next;
+    core.filename = cstr(ml.filename);
+    core.timestamp = ml.timestamp;
+    core.size = ml.size;
+    for data in glib_ffi::gslist_iter(ml.hashes) {
+        if let Some(h) = (data as *mut LrMetalinkHash).as_ref() {
+            core.hashes.push(librepo_core::metalink::MetalinkHash {
+                type_: cstr(h.type_),
+                value: cstr(h.value),
+            });
         }
-        let mut cur = (*ml).urls;
-        while !cur.is_null() {
-            let u = (*cur).data as *mut LrMetalinkUrl;
-            if !u.is_null() {
-                core.urls.push(librepo_core::metalink::MetalinkUrl {
-                    protocol: cstr((*u).protocol),
-                    type_: cstr((*u).type_),
-                    location: cstr((*u).location),
-                    preference: (*u).preference,
-                    url: cstr((*u).url),
-                });
-            }
-            cur = (*cur).next;
+    }
+    for data in glib_ffi::gslist_iter(ml.urls) {
+        if let Some(u) = (data as *mut LrMetalinkUrl).as_ref() {
+            core.urls.push(librepo_core::metalink::MetalinkUrl {
+                protocol: cstr(u.protocol),
+                type_: cstr(u.type_),
+                location: cstr(u.location),
+                preference: u.preference,
+                url: cstr(u.url),
+            });
         }
-        let mut cur = (*ml).alternates;
-        while !cur.is_null() {
-            let a = (*cur).data as *mut LrMetalinkAlternate;
-            if !a.is_null() {
-                let mut hashes = Vec::new();
-                let mut hc = (*a).hashes;
-                while !hc.is_null() {
-                    let h = (*hc).data as *mut LrMetalinkHash;
-                    if !h.is_null() {
-                        hashes.push(librepo_core::metalink::MetalinkHash {
-                            type_: cstr((*h).type_),
-                            value: cstr((*h).value),
-                        });
-                    }
-                    hc = (*hc).next;
-                }
-                core.alternates.push(librepo_core::metalink::MetalinkAlternate {
-                    timestamp: (*a).timestamp,
-                    size: (*a).size,
-                    hashes,
-                });
-            }
-            cur = (*cur).next;
+    }
+    for data in glib_ffi::gslist_iter(ml.alternates) {
+        let a = data as *mut LrMetalinkAlternate;
+        if a.is_null() {
+            continue;
         }
+        let hashes = glib_ffi::gslist_iter(unsafe { (*a).hashes })
+            .filter_map(|data| (data as *mut LrMetalinkHash).as_ref())
+            .map(|h| librepo_core::metalink::MetalinkHash {
+                type_: cstr(h.type_),
+                value: cstr(h.value),
+            })
+            .collect();
+        core.alternates.push(librepo_core::metalink::MetalinkAlternate {
+            timestamp: unsafe { (*a).timestamp },
+            size: unsafe { (*a).size },
+            hashes,
+        });
     }
     core
 }

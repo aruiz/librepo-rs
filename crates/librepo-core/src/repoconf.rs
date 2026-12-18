@@ -47,115 +47,109 @@ pub enum KeyFileError {
     Parse(String),
 }
 
+/// Multiline continuation preprocessing: a line starting with a space
+/// continues the previous logical line, joined with a newline after a
+/// dangling '=' or a ';' otherwise.
+fn normalize_continuations(data: &str) -> String {
+    let mut logical_lines: Vec<String> = Vec::new();
+    for line in data.replace('\t', " ").split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let continuation = line.starts_with(' ').then(|| logical_lines.last_mut()).flatten();
+        if let Some(last) = continuation {
+            let sep = if last.ends_with('=') { '\n' } else { ';' };
+            last.push(sep);
+            last.push_str(line.trim_start());
+            continue;
+        }
+        logical_lines.push(line.to_string());
+    }
+    logical_lines.join("\n")
+}
+
 impl KeyFile {
     /// `g_key_file_load_from_data` with KEEP_COMMENTS.
     pub fn load_from_data(data: &str) -> Result<KeyFile, KeyFileError> {
-        // Multiline continuation preprocessing
-        let normalized: String = {
-            let mut logical_lines: Vec<String> = Vec::new();
-            for line in data.replace('\t', " ").split('\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                if line.starts_with(' ') {
-                    if let Some(last) = logical_lines.last_mut() {
-                        let cont = line.trim_start();
-                        if last.ends_with('=') {
-                            last.push('\n');
-                            last.push_str(cont);
-                        } else {
-                            last.push(';');
-                            last.push_str(cont);
-                        }
-                        continue;
-                    }
-                }
-                logical_lines.push(line.to_string());
-            }
-            logical_lines.join("\n")
-        };
+        let normalized = normalize_continuations(data);
 
-        let mut kf = KeyFile {
-            groups: Vec::new(),
-            top_comments: Vec::new(),
-        };
-        let mut cur: Option<usize> = None;
-
+        let mut kf = KeyFile::default();
         for line in normalized.split('\n') {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if trimmed.starts_with('#') || trimmed.starts_with(';') {
-                match cur {
-                    Some(gi) => kf.groups[gi].entries.push(Entry::Comment(line.to_string())),
+                match kf.groups.last_mut() {
+                    Some(g) => g.entries.push(Entry::Comment(line.to_string())),
                     None => kf.top_comments.push(line.to_string()),
                 }
                 continue;
             }
             if trimmed.starts_with('[') {
-                let end = match trimmed.find(']') {
-                    Some(e) => e,
-                    None => {
-                        return Err(KeyFileError::Parse(format!(
-                            "Key file contains line \"{}\" which is not valid",
-                            line
-                        )))
-                    }
-                };
-                let name = trimmed[1..end].trim().to_string();
-                if name.is_empty() || name.contains('[') {
-                    return Err(KeyFileError::Parse(format!(
-                        "Invalid group name \"{}\"",
-                        name
-                    )));
-                }
-                if kf.groups.iter().any(|g| g.name.eq_ignore_ascii_case(&name)) {
-                    return Err(KeyFileError::Parse(format!(
-                        "Key file contains group \"{}\" multiple times",
-                        name
-                    )));
-                }
-                kf.groups.push(Group {
-                    name,
-                    entries: Vec::new(),
-                });
-                cur = Some(kf.groups.len() - 1);
+                Self::parse_group_header(&mut kf, line, trimmed)?;
                 continue;
             }
-            let eq = match line.find('=') {
-                Some(e) => e,
-                None => {
-                    return Err(KeyFileError::Parse(format!(
-                        "Key file contains line \"{}\" which is not a key-value pair",
-                        line
-                    )))
-                }
-            };
-            let gi = match cur {
-                Some(gi) => gi,
-                None => {
-                    return Err(KeyFileError::Parse(
-                        "Key file does not start with a group".to_string(),
-                    ))
-                }
-            };
-            let key = line[..eq].trim().to_ascii_lowercase();
-            let value = line[eq + 1..].trim_matches('\n').to_string();
-            // GLib: value keeps leading whitespace after '=', trailing
-            // whitespace stripped (with the exception of newlines)
-            let value = value.trim_end().to_string();
-            if kf.groups[gi].entries.iter().any(|e| {
-                matches!(e, Entry::Pair { key: k, .. } if k.eq_ignore_ascii_case(&key))
-            }) {
-                return Err(KeyFileError::Parse(format!(
-                    "Key file contains key \"{}\" multiple times",
-                    key
-                )));
-            }
-            kf.groups[gi].entries.push(Entry::Pair { key, value });
+            Self::parse_key_value(&mut kf, line)?;
         }
         Ok(kf)
+    }
+
+    /// Parse a `[group]` header and append the group.
+    fn parse_group_header(kf: &mut KeyFile, line: &str, trimmed: &str) -> Result<(), KeyFileError> {
+        let end = trimmed.find(']').ok_or_else(|| {
+            KeyFileError::Parse(format!(
+                "Key file contains line \"{}\" which is not valid",
+                line
+            ))
+        })?;
+        let name = trimmed[1..end].trim().to_string();
+        if name.is_empty() || name.contains('[') {
+            return Err(KeyFileError::Parse(format!(
+                "Invalid group name \"{}\"",
+                name
+            )));
+        }
+        if kf.groups.iter().any(|g| g.name.eq_ignore_ascii_case(&name)) {
+            return Err(KeyFileError::Parse(format!(
+                "Key file contains group \"{}\" multiple times",
+                name
+            )));
+        }
+        kf.groups.push(Group {
+            name,
+            entries: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Parse a `key = value` line into the most recent group.
+    fn parse_key_value(kf: &mut KeyFile, line: &str) -> Result<(), KeyFileError> {
+        let eq = line.find('=').ok_or_else(|| {
+            KeyFileError::Parse(format!(
+                "Key file contains line \"{}\" which is not a key-value pair",
+                line
+            ))
+        })?;
+        let g = kf.groups.last_mut().ok_or_else(|| {
+            KeyFileError::Parse("Key file does not start with a group".to_string())
+        })?;
+        let key = line[..eq].trim().to_ascii_lowercase();
+        // GLib: value keeps leading whitespace after '=', trailing
+        // whitespace stripped (with the exception of newlines)
+        let value = line[eq + 1..].trim_matches('\n').trim_end().to_string();
+        if g
+            .entries
+            .iter()
+            .any(|e| matches!(e, Entry::Pair { key: k, .. } if k.eq_ignore_ascii_case(&key)))
+        {
+            return Err(KeyFileError::Parse(format!(
+                "Key file contains key \"{}\" multiple times",
+                key
+            )));
+        }
+        g.entries.push(Entry::Pair { key, value });
+        Ok(())
     }
 
     fn group_idx(&self, group: &str) -> Option<usize> {

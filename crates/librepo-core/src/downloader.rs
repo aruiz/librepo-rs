@@ -171,6 +171,17 @@ struct HandleBatch {
     preservetime: bool,
 }
 
+/// Outcome of testing one mirror in one pass of mirror selection.
+enum MirrorMatch {
+    /// All filters passed and the connection budget allows a transfer.
+    Ready,
+    /// Filters passed but the mirror is at its parallel-connection limit.
+    Busy,
+    /// Filtered out for this pass (already tried, failing, wrong
+    /// protocol, or offline).
+    Skip,
+}
+
 impl HandleBatch {
     fn adjust_running_transfers(&mut self, delta: i64) -> Option<i64> {
         self.running_transfers += delta;
@@ -710,44 +721,11 @@ impl<'t, 'a> Batch<'t, 'a> {
             let mut mirrors_iterated: i64 = 0;
             for m in &hb.mirrors {
                 mirrors_iterated += 1;
-                if pass == 0 {
-                    if t.tried_mirrors.contains(&m.id) {
-                        continue;
-                    }
-                    if self.opts.allowed_mirror_failures > 0
-                        && m.successful_transfers == 0
-                        && m.failed_transfers >= self.opts.allowed_mirror_failures
-                    {
-                        continue; // "bad" mirror
-                    }
-                } else {
-                    // Relaxed passes: skip FILE mirrors and heavily-failing
-                    if m.protocol == Protocol::File {
-                        continue;
-                    }
-                    if m.failed_transfers > mirrors_iterated {
-                        continue;
-                    }
+                match self.classify_mirror(hb, m, t, is_zchunk, pass, mirrors_iterated) {
+                    MirrorMatch::Ready => return Ok(Some(m.id)),
+                    MirrorMatch::Busy => busy = true,
+                    MirrorMatch::Skip => {}
                 }
-                if m.protocol == Protocol::Rsync {
-                    continue;
-                }
-                if is_zchunk && m.protocol == Protocol::Ftp {
-                    continue;
-                }
-                if hb.offline && m.protocol != Protocol::File {
-                    continue;
-                }
-                let allowed = if m.allowed_parallel_connections != 0 {
-                    m.allowed_parallel_connections
-                } else {
-                    self.opts.max_connection_per_host
-                };
-                if allowed >= 0 && m.running_transfers >= allowed {
-                    busy = true;
-                    continue;
-                }
-                return Ok(Some(m.id));
             }
         }
         if busy {
@@ -755,6 +733,52 @@ impl<'t, 'a> Batch<'t, 'a> {
         } else {
             Err(())
         }
+    }
+
+    /// Whether `m` may serve `t` on `pass` of mirror selection.
+    fn classify_mirror(
+        &self,
+        hb: &HandleBatch,
+        m: &MirrorStat,
+        t: &Target,
+        is_zchunk: bool,
+        pass: usize,
+        mirrors_iterated: i64,
+    ) -> MirrorMatch {
+        if pass == 0 {
+            if t.tried_mirrors.contains(&m.id) {
+                return MirrorMatch::Skip;
+            }
+            if self.opts.allowed_mirror_failures > 0
+                && m.successful_transfers == 0
+                && m.failed_transfers >= self.opts.allowed_mirror_failures
+            {
+                return MirrorMatch::Skip; // "bad" mirror
+            }
+        } else {
+            // Relaxed passes: skip FILE mirrors and heavily-failing
+            if m.protocol == Protocol::File || m.failed_transfers > mirrors_iterated {
+                return MirrorMatch::Skip;
+            }
+        }
+        if m.protocol == Protocol::Rsync {
+            return MirrorMatch::Skip;
+        }
+        if is_zchunk && m.protocol == Protocol::Ftp {
+            return MirrorMatch::Skip;
+        }
+        if hb.offline && m.protocol != Protocol::File {
+            return MirrorMatch::Skip;
+        }
+        let allowed = if m.allowed_parallel_connections != 0 {
+            m.allowed_parallel_connections
+        } else {
+            self.opts.max_connection_per_host
+        };
+        if allowed >= 0 && m.running_transfers >= allowed {
+            return MirrorMatch::Busy;
+        }
+        MirrorMatch::Ready
     }
 
     /// Build the curl easy handle for one attempt and add it to multi.
@@ -1044,6 +1068,29 @@ impl<'t, 'a> Batch<'t, 'a> {
         self.running.iter().position(|t| t.easy == easy)
     }
 
+    /// Serious error + possibly-overloaded mirror: lower its parallel
+    /// connection limit and give it another chance.
+    fn mark_mirror_overloaded(&mut self, idx: usize, handle_id: u64, mid: u32) {
+        let target_has_running = self.running.iter().any(|t| t.mirror_id == Some(mid));
+        let Some(hb) = self.handles.get_mut(&handle_id) else {
+            return;
+        };
+        let Some(m) = hb.mirrors.iter_mut().find(|m| m.id == mid) else {
+            return;
+        };
+        let overloaded = target_has_running
+            || (m.successful_transfers > 0
+                && m.failed_transfers < m.max_tried_parallel_connections);
+        if overloaded {
+            m.allowed_parallel_connections = if target_has_running {
+                m.running_transfers
+            } else {
+                1
+            };
+            self.targets[idx].tried_mirrors.retain(|&x| x != mid);
+        }
+    }
+
     /// Full finish handling: classify, verify, callbacks, retry, sort.
     fn process_finished_transfer(&mut self, easy: *mut CURL, curl_code: CURLcode) -> LrResult<()> {
         let pos = match self.find_running_by_easy(easy) {
@@ -1208,22 +1255,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             // parallel limit and give it another chance.
             if !fatal_err && serious {
                 if let Some(mid) = mirror_id {
-                    let target_has_running = self.running.iter().any(|t| t.mirror_id == Some(mid));
-                    if let Some(hb) = self.handles.get_mut(&handle_id) {
-                        if let Some(m) = hb.mirrors.iter_mut().find(|m| m.id == mid) {
-                            let overloaded = target_has_running
-                                || (m.successful_transfers > 0
-                                    && m.failed_transfers < m.max_tried_parallel_connections);
-                            if overloaded {
-                                m.allowed_parallel_connections = if target_has_running {
-                                    m.running_transfers
-                                } else {
-                                    1
-                                };
-                                self.targets[idx].tried_mirrors.retain(|&x| x != mid);
-                            }
-                        }
-                    }
+                    self.mark_mirror_overloaded(idx, handle_id, mid);
                 }
             }
 

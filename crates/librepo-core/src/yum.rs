@@ -787,48 +787,61 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
     {
         let h = handle_rc.borrow();
         let repomd = result.repomd.as_ref().unwrap();
-        for record in &repomd.records {
-            if !repomd_record_enabled(&h, repomd, record) {
-                continue;
-            }
-            let href = match &record.location_href {
-                Some(hh) => hh,
-                None => continue,
-            };
-            let path = pathconcat(&[&base, href]);
-            if !std::fs::metadata(&path)
-                .map(|m| m.is_file())
-                .unwrap_or(false)
-            {
-                if ignoremissing {
-                    continue;
-                }
-                return Err(LrError::new(
-                    LrRc::IncompleteRepo,
-                    format!("Incomplete repository - {} is missing", record.type_),
-                ));
-            }
-            result
-                .repo
-                .as_mut()
-                .unwrap()
-                .update_path(&record.type_, &path);
-        }
+        let repo = result.repo.as_mut().unwrap();
+        locate_local_records(&h, &base, repomd, repo, ignoremissing)?;
     }
 
     // Checksums of located records
     if checksum_enabled {
         let repomd = result.repomd.as_ref().unwrap();
         let repo0 = result.repo.as_ref().unwrap();
-        for record in &repomd.records {
-            let path = match repo0.path(&record.type_) {
-                Some(p) => p.to_string(),
-                None => continue,
-            };
-            check_md_record_checksum(record, &path)?;
-        }
+        verify_local_checksums(repomd, repo0)?;
     }
 
+    Ok(())
+}
+
+/// Record location for a local repository: resolve each enabled repomd
+/// record under `base` and register the paths of the ones present.
+fn locate_local_records(
+    h: &Handle,
+    base: &str,
+    repomd: &RepoMd,
+    repo: &mut YumRepo,
+    ignoremissing: bool,
+) -> LrResult<()> {
+    for record in &repomd.records {
+        if !repomd_record_enabled(h, repomd, record) {
+            continue;
+        }
+        let href = match &record.location_href {
+            Some(hh) => hh,
+            None => continue,
+        };
+        let path = pathconcat(&[base, href]);
+        if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+            if !ignoremissing {
+                return Err(LrError::new(
+                    LrRc::IncompleteRepo,
+                    format!("Incomplete repository - {} is missing", record.type_),
+                ));
+            }
+            continue;
+        }
+        repo.update_path(&record.type_, &path);
+    }
+    Ok(())
+}
+
+/// Verify the checksums of the records located by `locate_local_records`.
+fn verify_local_checksums(repomd: &RepoMd, repo: &YumRepo) -> LrResult<()> {
+    for record in &repomd.records {
+        let path = match repo.path(&record.type_) {
+            Some(p) => p.to_string(),
+            None => continue,
+        };
+        check_md_record_checksum(record, &path)?;
+    }
     Ok(())
 }
 
@@ -1040,7 +1053,65 @@ struct RecordPlan {
     paths: Vec<(String, String)>, // (metadata type, destination)
 }
 
-/// Plan the targets of a repository's records.
+/// True when update mode already located this record locally and it is
+/// still usable: a plain file that also verifies when the current
+/// checksum policy requires it.
+fn record_already_located(
+    result: &ResultObj,
+    record: &RepoMdRecord,
+    checksum_enabled: bool,
+    verify_reused_records: bool,
+) -> bool {
+    result
+        .repo
+        .as_ref()
+        .unwrap()
+        .path(&record.type_)
+        .is_some_and(|p| {
+            if verify_reused_records {
+                std::path::Path::new(p).is_file()
+                    && (!checksum_enabled || check_md_record_checksum(record, p).is_ok())
+            } else {
+                std::fs::metadata(p).is_ok()
+            }
+        })
+}
+
+/// Reject destinations whose resolved parent directory escapes the
+/// repository destination directory.
+fn ensure_path_within(href: &str, dest: &str, real_destdir: &std::path::Path) -> LrResult<()> {
+    let Some(parent) = std::path::Path::new(dest).parent() else {
+        return Ok(());
+    };
+    let Ok(real_parent) = std::fs::canonicalize(parent) else {
+        return Ok(());
+    };
+    if !real_parent.starts_with(real_destdir) {
+        return Err(LrError::new(LrRc::Io, format!("Invalid path: {}", href)));
+    }
+    Ok(())
+}
+
+/// The checksum spec for a repomd record when checksum verification is
+/// enabled; empty when disabled or the record has no usable checksum.
+fn record_checksums(record: &RepoMdRecord, checksum_enabled: bool) -> Vec<(ChecksumType, String)> {
+    let mut checksums = Vec::new();
+    if !checksum_enabled {
+        return checksums;
+    }
+    let (Some(t), Some(v)) = (&record.checksum_type, &record.checksum) else {
+        return checksums;
+    };
+    if v.is_empty() {
+        return checksums;
+    }
+    let ct = ChecksumType::from_name(t);
+    if ct != ChecksumType::Unknown {
+        checksums.push((ct, v.clone()));
+    }
+    checksums
+}
+
 fn plan_records(
     handle_rc: &Rc<RefCell<Handle>>,
     result: &ResultObj,
@@ -1078,44 +1149,15 @@ fn plan_records(
             // Reuse a located record only if it is still a usable file under
             // the current checksum policy. Otherwise plan a replacement.
             if update
-                && result
-                    .repo
-                    .as_ref()
-                    .unwrap()
-                    .path(&record.type_)
-                    .is_some_and(|p| {
-                        if verify_reused_records {
-                            std::path::Path::new(p).is_file()
-                                && (!checksum_enabled
-                                    || check_md_record_checksum(record, p).is_ok())
-                        } else {
-                            std::fs::metadata(p).is_ok()
-                        }
-                    })
+                && record_already_located(result, record, checksum_enabled, verify_reused_records)
             {
                 continue;
             }
 
             // Path safety
-            if let Some(parent) = std::path::Path::new(&dest).parent() {
-                if let Ok(real_parent) = std::fs::canonicalize(parent) {
-                    if !real_parent.starts_with(&real_destdir) {
-                        return Err(LrError::new(LrRc::Io, format!("Invalid path: {}", href)));
-                    }
-                }
-            }
+            ensure_path_within(&href, &dest, &real_destdir)?;
 
-            let mut checksums: Vec<(ChecksumType, String)> = Vec::new();
-            if checksum_enabled {
-                if let (Some(t), Some(v)) = (&record.checksum_type, &record.checksum) {
-                    if !v.is_empty() {
-                        let ct = ChecksumType::from_name(t);
-                        if ct != ChecksumType::Unknown {
-                            checksums.push((ct, v.clone()));
-                        }
-                    }
-                }
-            }
+            let checksums = record_checksums(record, checksum_enabled);
 
             let (progresscb, mirrorfailurecb) = handle_callbacks_for(&h, &record.type_);
             let spec = TargetSpec {
