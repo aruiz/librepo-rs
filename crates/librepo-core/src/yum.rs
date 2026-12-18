@@ -8,9 +8,8 @@
 //! Yum repository download/localize flow.
 
 use std::cell::RefCell;
-use std::io::Seek as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::io::{AsRawFd as _, RawFd};
+use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, RawFd};
 use std::rc::Rc;
 
 use crate::checksum::{checksum_fd_compare, ChecksumType};
@@ -141,26 +140,18 @@ pub fn download_url(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> Lr
     };
     let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
     downloader::download(&mut targets, true, false)?;
-    // Rewind the caller's fd
-    {
-        use std::os::unix::io::FromRawFd;
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        let _ = f.seek(std::io::SeekFrom::Start(0));
-        std::mem::forget(f);
-    }
+    // Rewind the caller's fd without taking ownership.
+    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
     Ok(())
 }
 
 /// The same, up to 3 attempts with ftruncate between.
 pub fn download_url_retry(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> LrResult<()> {
-    use std::os::unix::io::FromRawFd;
     let mut last_err = None;
     for _ in 0..3 {
-        {
-            let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-            let _ = f.set_len(0);
-            let _ = f.seek(std::io::SeekFrom::Start(0));
-            std::mem::forget(f);
+        unsafe {
+            libc::ftruncate(fd, 0);
+            libc::lseek(fd, 0, libc::SEEK_SET);
         }
         match download_url(handle_rc, url, fd) {
             Ok(()) => return Ok(()),
@@ -372,12 +363,9 @@ fn prepare_mirrorlist_source(
                 let path = pathconcat(&[lp, "mirrorlist"]);
                 if let Ok(meta) = std::fs::metadata(&path) {
                     if meta.is_file() {
-                        let file = std::fs::File::open(&path).map_err(|e| {
-                            LrError::new(LrRc::Io, format!("open {}: {}", path, e))
-                        })?;
-                        let fd = file.as_raw_fd();
-                        std::mem::forget(file); // handle owns the fd now
-                        handle_rc.borrow_mut().mirrorlist_fd = fd;
+                        let file = std::fs::File::open(&path)
+                            .map_err(|e| LrError::new(LrRc::Io, format!("open {}: {}", path, e)))?;
+                        handle_rc.borrow_mut().mirrorlist_fd = file.into_raw_fd();
                     }
                 }
             }
@@ -391,15 +379,15 @@ fn prepare_mirrorlist_source(
             return Ok(());
         }
     }
-    // Download
-    let fd = crate::util::gettmpfile();
+    // Keep ownership through download and give the parser its own descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(crate::util::gettmpfile()) };
     let url = prepend_url_protocol(&mirrorlisturl).unwrap_or(mirrorlisturl);
-    download_url_retry(handle_rc, &url, fd)?;
+    download_url_retry(handle_rc, &url, file.as_raw_fd())?;
     {
-        use std::os::unix::io::FromRawFd;
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        let _ = f.seek(std::io::SeekFrom::Start(0));
-        let ml = mirrorlist::parse_file(f)
+        let parser_file = file.try_clone().map_err(|e| {
+            LrError::new(LrRc::Io, format!("Cannot duplicate mirrorlist fd: {}", e))
+        })?;
+        let ml = mirrorlist::parse_file(parser_file)
             .map_err(|e| LrError::new(e.code, format!("Mirrorlist parser error: {}", e.msg)))?;
         if ml.urls.is_empty() {
             return Err(LrError::new(LrRc::MlBad, "No URLs in mirrorlist"));
@@ -408,7 +396,7 @@ fn prepare_mirrorlist_source(
         let list = std::mem::take(&mut h.mirrorlist_mirrors);
         h.mirrorlist_mirrors = append_mirrorlist(list, &ml, urlvars);
     }
-    handle_rc.borrow_mut().mirrorlist_fd = fd;
+    handle_rc.borrow_mut().mirrorlist_fd = file.into_raw_fd();
     Ok(())
 }
 
@@ -428,12 +416,9 @@ fn prepare_metalink_source(
                 let path = pathconcat(&[lp, "metalink.xml"]);
                 if let Ok(meta) = std::fs::metadata(&path) {
                     if meta.is_file() {
-                        let file = std::fs::File::open(&path).map_err(|e| {
-                            LrError::new(LrRc::Io, format!("open {}: {}", path, e))
-                        })?;
-                        let fd = file.as_raw_fd();
-                        std::mem::forget(file);
-                        handle_rc.borrow_mut().metalink_fd = fd;
+                        let file = std::fs::File::open(&path)
+                            .map_err(|e| LrError::new(LrRc::Io, format!("open {}: {}", path, e)))?;
+                        handle_rc.borrow_mut().metalink_fd = file.into_raw_fd();
                     }
                 }
             }
@@ -446,14 +431,14 @@ fn prepare_metalink_source(
             return Ok(());
         }
     }
-    let fd = crate::util::gettmpfile();
+    let file = unsafe { std::fs::File::from_raw_fd(crate::util::gettmpfile()) };
     let url = prepend_url_protocol(&metalinkurl).unwrap_or(metalinkurl);
-    download_url_retry(handle_rc, &url, fd)?;
+    download_url_retry(handle_rc, &url, file.as_raw_fd())?;
     {
-        use std::os::unix::io::FromRawFd;
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        let _ = f.seek(std::io::SeekFrom::Start(0));
-        let mut ml = metalink::parse_file(f, "repomd.xml", None)
+        let parser_file = file
+            .try_clone()
+            .map_err(|e| LrError::new(LrRc::Io, format!("Cannot duplicate metalink fd: {}", e)))?;
+        let mut ml = metalink::parse_file(parser_file, "repomd.xml", None)
             .map_err(|e| LrError::new(e.code, format!("Metalink parser error: {}", e.msg)))?;
 
         // Exclusion filters (GRegex-backed predicates from the ABI layer)
@@ -490,7 +475,7 @@ fn prepare_metalink_source(
         h.metalink_mirrors = append_metalink(list, &ml, Some("repodata/repomd.xml"), urlvars);
         h.metalink = Some(ml);
     }
-    handle_rc.borrow_mut().metalink_fd = fd;
+    handle_rc.borrow_mut().metalink_fd = file.into_raw_fd();
     Ok(())
 }
 
@@ -558,6 +543,26 @@ fn repomd_record_enabled(handle: &Handle, repomd: &RepoMd, record: &RepoMdRecord
 
 /// Implements `lr_handle_perform`.
 pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResult<()> {
+    match prepare_perform(handle_rc, result)? {
+        PerformStage::Done => Ok(()),
+        PerformStage::Local => use_local(handle_rc, result),
+        PerformStage::Remote => {
+            let records = prepare_remote_records(handle_rc, result)?;
+            download_repo_metadata(records, result)
+        }
+    }
+}
+
+enum PerformStage {
+    Done,
+    Local,
+    Remote,
+}
+
+fn prepare_perform(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+) -> LrResult<PerformStage> {
     // Sanity checks
     {
         let h = handle_rc.borrow();
@@ -585,9 +590,8 @@ pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrRes
             }
             h.destdir = result.destdir.clone();
         } else if h.destdir.is_none() && !h.local {
-            let dir = crate::util::gettmpdir().ok_or_else(|| {
-                LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir")
-            })?;
+            let dir = crate::util::gettmpdir()
+                .ok_or_else(|| LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir"))?;
             h.destdir = dir.to_str().map(|s| s.to_string());
         }
     }
@@ -598,7 +602,7 @@ pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrRes
 
     // Fetch mirrors only?
     if handle_rc.borrow().fetchmirrors {
-        return Ok(());
+        return Ok(PerformStage::Done);
     }
 
     // Result freshness
@@ -612,19 +616,21 @@ pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrRes
                 ));
             }
         } else if result.repo.is_some() || result.repomd.is_some() {
-            return Err(LrError::new(LrRc::AlreadyUsedResult, "LrResult object is not clean"));
+            return Err(LrError::new(
+                LrRc::AlreadyUsedResult,
+                "LrResult object is not clean",
+            ));
         } else {
             result.repo = Some(YumRepo::default());
             result.repomd = Some(RepoMd::default());
         }
     }
 
-    let local = handle_rc.borrow().local;
-    if local {
-        use_local(handle_rc, result)
+    Ok(if handle_rc.borrow().local {
+        PerformStage::Local
     } else {
-        download_remote(handle_rc, result)
-    }
+        PerformStage::Remote
+    })
 }
 
 /// Load a local repository in place.
@@ -772,7 +778,10 @@ fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
 }
 
 /// Download a repository.
-fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResult<()> {
+fn prepare_remote_records(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+) -> LrResult<RecordPlan> {
     {
         let h = handle_rc.borrow();
         prepare_repodata_dir(&h)?;
@@ -822,8 +831,6 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
             .mode(0o666)
             .open(&repomd_path)
             .map_err(|e| LrError::new(LrRc::Io, format!("Cannot create {}: {}", repomd_path, e)))?;
-        let fd = file.as_raw_fd();
-        std::mem::forget(file);
 
         let (progresscb, mirrorfailurecb) = {
             let h = handle_rc.borrow();
@@ -831,7 +838,7 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
         };
         let spec = TargetSpec {
             path: "repodata/repomd.xml".to_string(),
-            fd,
+            fd: file.as_raw_fd(),
             checksums,
             no_cache: true,
             progresscb,
@@ -841,6 +848,8 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
         let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
         downloader::download(&mut targets, true, false)
             .map_err(|e| LrError::new(e.code, format!("Cannot download repomd.xml: {}", e.msg)))?;
+        // The downloader closes its duplicate; close the original here.
+        drop(file);
         if let Some(used) = targets[0].usedmirror.clone() {
             handle_rc.borrow_mut().used_mirror = Some(used);
         }
@@ -863,18 +872,20 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
                 .truncate(true)
                 .mode(0o666)
                 .open(&sig_path)
-                .map_err(|e| LrError::new(LrRc::Io, format!("Cannot create {}: {}", sig_path, e)))?;
-            let sig_fd = sig_file.as_raw_fd();
-            std::mem::forget(sig_file);
+                .map_err(|e| {
+                    LrError::new(LrRc::Io, format!("Cannot create {}: {}", sig_path, e))
+                })?;
 
             let url = pathconcat(&[&used_mirror, "repodata/repomd.xml.asc"]);
             let spec = TargetSpec {
                 path: url.clone(),
-                fd: sig_fd,
+                fd: sig_file.as_raw_fd(),
                 ..Default::default()
             };
             let mut targets = vec![DlTarget::new(spec, None)];
-            match downloader::download(&mut targets, true, false) {
+            let download = downloader::download(&mut targets, true, false);
+            drop(sig_file);
+            match download {
                 Ok(()) => {
                     let gnupghomedir = handle_rc.borrow().gnupghomedir.clone();
                     crate::gpg::check_signature(&sig_path, &repomd_path, gnupghomedir.as_deref())
@@ -923,34 +934,38 @@ fn download_remote(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> L
             .or_else(|| h.urls.as_ref().and_then(|u| u.first().cloned()));
     }
 
-    download_repo_metadata(handle_rc, result)
+    plan_records(handle_rc, result)
 }
 
-/// Download the records of the repository and collect their errors.
-fn download_repo_metadata(
-    handle_rc: &Rc<RefCell<Handle>>,
-    result: &mut ResultObj,
-) -> LrResult<()> {
-    let (repomd, destdir, checksum_enabled, update) = {
+#[derive(Default)]
+struct RecordPlan {
+    targets: Vec<DlTarget<'static>>,
+    paths: Vec<(String, String)>, // (metadata type, destination)
+}
+
+/// Plan the targets of a repository's records.
+fn plan_records(handle_rc: &Rc<RefCell<Handle>>, result: &ResultObj) -> LrResult<RecordPlan> {
+    let Some(repomd) = result.repomd.as_ref() else {
+        return Ok(RecordPlan::default());
+    };
+    let (destdir, checksum_enabled, update) = {
         let h = handle_rc.borrow();
         (
-            result.repomd.clone().unwrap_or_default(),
             h.destdir.clone().unwrap_or_default(),
             h.checks & LR_CHECK_CHECKSUM != 0,
             h.update,
         )
     };
 
-    let real_destdir = std::fs::canonicalize(&destdir)
-        .unwrap_or_else(|_| std::path::PathBuf::from(&destdir));
+    let real_destdir =
+        std::fs::canonicalize(&destdir).unwrap_or_else(|_| std::path::PathBuf::from(&destdir));
 
-    let mut targets: Vec<DlTarget> = Vec::new();
-    let mut target_info: Vec<(String, String)> = Vec::new(); // (type, dest path)
+    let mut plan = RecordPlan::default();
 
     {
         let h = handle_rc.borrow();
         for record in &repomd.records {
-            if !repomd_record_enabled(&h, &repomd, record) {
+            if !repomd_record_enabled(&h, repomd, record) {
                 continue;
             }
             let href = match &record.location_href {
@@ -993,10 +1008,7 @@ fn download_repo_metadata(
                 }
             }
 
-            let (progresscb, mirrorfailurecb) = {
-                let h = handle_rc.borrow();
-                handle_callbacks_for(&h, &record.type_)
-            };
+            let (progresscb, mirrorfailurecb) = handle_callbacks_for(&h, &record.type_);
             let spec = TargetSpec {
                 path: href,
                 baseurl: record.location_base.clone(),
@@ -1006,49 +1018,691 @@ fn download_repo_metadata(
                 mirrorfailurecb,
                 ..Default::default()
             };
-            target_info.push((record.type_.clone(), dest));
-            targets.push(DlTarget::new(spec, Some(Rc::clone(handle_rc))));
+            plan.paths.push((record.type_.clone(), dest));
+            plan.targets
+                .push(DlTarget::new(spec, Some(Rc::clone(handle_rc))));
         }
     }
 
-    if targets.is_empty() {
+    Ok(plan)
+}
+
+/// Download the planned records and collect their errors.
+fn download_repo_metadata(mut plan: RecordPlan, result: &mut ResultObj) -> LrResult<()> {
+    if plan.targets.is_empty() {
         return Ok(());
     }
+    download_records(&mut plan.targets)?;
+    let mut errors = Vec::new();
+    for (target, path) in plan.targets.iter().zip(&plan.paths) {
+        apply_record(target, path, result, &mut errors);
+    }
+    record_errors(errors)
+}
 
-    let dl_result = downloader::download(&mut targets, false, false);
-
-    match dl_result {
-        Ok(()) => {
-            let mut errors: Vec<String> = Vec::new();
-            for (t, (type_, dest)) in targets.iter().zip(target_info.iter()) {
-                if t.rcode != LrRc::Ok {
-                    errors.push(format!(
-                        "{} - {}",
-                        t.spec.path,
-                        t.err.as_deref().unwrap_or("unknown error")
-                    ));
-                } else {
-                    result.repo.as_mut().unwrap().update_path(type_, dest);
-                }
-            }
-            if !errors.is_empty() {
-                return Err(LrError::new(
-                    LrRc::Io,
-                    format!("Downloading error(s): {}", errors.join("; ")),
-                ));
-            }
-            Ok(())
-        }
-        Err(e) => Err(LrError::new(
+fn download_records(targets: &mut Vec<DlTarget<'_>>) -> LrResult<()> {
+    downloader::download(targets, false, false).map_err(|e| {
+        LrError::new(
             e.code,
             format!("Yum repo downloading error: Downloading error: {}", e.msg),
-        )),
+        )
+    })
+}
+
+fn apply_record(
+    target: &DlTarget<'_>,
+    (type_, dest): &(String, String),
+    result: &mut ResultObj,
+    errors: &mut Vec<String>,
+) {
+    if target.rcode == LrRc::Ok {
+        result.repo.as_mut().unwrap().update_path(type_, dest);
+    } else {
+        errors.push(format!(
+            "{} - {}",
+            target.spec.path,
+            target.err.as_deref().unwrap_or("unknown error")
+        ));
+    }
+}
+
+fn record_errors(errors: Vec<String>) -> LrResult<()> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(LrError::new(
+            LrRc::Io,
+            format!("Downloading error(s): {}", errors.join("; ")),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep this driver out of the ABI until metadata-target ownership, callbacks,
+    // counters and error reporting are per repository. No staged mirror/index I/O.
+    mod record_batch {
+        use super::*;
+        use std::collections::{HashSet, VecDeque};
+        use std::os::unix::fs::MetadataExt;
+        use std::path::{Path, PathBuf};
+
+        type RepoHandle = Rc<RefCell<Handle>>;
+
+        #[derive(Default)]
+        struct Repository {
+            result: ResultObj,
+            plan: RecordPlan,
+            record_errors: Vec<String>,
+            error: Option<LrError>,
+        }
+
+        // Only fresh remote repositories with independent existing output roots
+        // are candidates. Reject conflicts before any setup, including mkdir/callbacks.
+        fn independent_roots(handles: &[RepoHandle]) -> Option<Vec<PathBuf>> {
+            let mut ids = HashSet::new();
+            let mut inodes = HashSet::new();
+            let mut roots: Vec<PathBuf> = Vec::new();
+            for handle in handles {
+                let h = handle.borrow();
+                if h.local
+                    || h.offline
+                    || h.update
+                    || h.fetchmirrors
+                    || h.fastestmirror
+                    || !ids.insert(h.id)
+                {
+                    return None;
+                }
+                let root = Path::new(h.destdir.as_deref()?).canonicalize().ok()?;
+                let meta = root.metadata().ok()?;
+                if !inodes.insert((meta.dev(), meta.ino()))
+                    || roots
+                        .iter()
+                        .any(|r| r.starts_with(&root) || root.starts_with(r))
+                    || root.read_dir().ok()?.next().is_some()
+                {
+                    return None;
+                }
+                roots.push(root);
+            }
+            Some(roots)
+        }
+
+        // After parsing, restrict the prototype further to distinct, new files
+        // directly under each real repodata directory. Don't broaden existing path rules.
+        fn independent_records(repositories: &[Repository], roots: &[PathBuf]) -> bool {
+            let mut dirs = HashSet::new();
+            let mut files = HashSet::new();
+            for (repo, root) in repositories.iter().zip(roots) {
+                if repo.plan.targets.is_empty() {
+                    continue;
+                }
+                let dir = root.join("repodata");
+                let Ok(meta) = dir.symlink_metadata() else {
+                    return false;
+                };
+                if !meta.is_dir() || !dirs.insert((meta.dev(), meta.ino())) {
+                    return false;
+                }
+                for (target, (_, dest)) in repo.plan.targets.iter().zip(&repo.plan.paths) {
+                    let mut components = Path::new(&target.spec.path).components();
+                    use std::path::Component::Normal;
+                    if components.next() != Some(Normal("repodata".as_ref())) {
+                        return false;
+                    }
+                    let Some(Normal(name)) = components.next() else {
+                        return false;
+                    };
+                    let dest = Path::new(dest);
+                    if components.next().is_some()
+                        || dest.parent().and_then(|p| p.canonicalize().ok()).as_ref() != Some(&dir)
+                        || !files.insert(dir.join(name))
+                        || !matches!(dest.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        fn repo_failure(repo: &mut Repository, run: LrResult<()>) -> LrResult<()> {
+            if let Err(e) = run {
+                if matches!(
+                    e.code,
+                    LrRc::Interrupted | LrRc::CbInterrupted | LrRc::CurlM
+                ) {
+                    return Err(e);
+                }
+                repo.error = Some(e);
+            }
+            Ok(())
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Schedule {
+            Sequential,
+            PreparedSequential,
+            Shared,
+        }
+
+        fn run(handles: &[RepoHandle], share: bool) -> LrResult<(Schedule, Vec<Repository>)> {
+            let mut repositories: Vec<_> =
+                (0..handles.len()).map(|_| Repository::default()).collect();
+            let Some(roots) = share.then(|| independent_roots(handles)).flatten() else {
+                for (handle, repo) in handles.iter().zip(&mut repositories) {
+                    let run = perform(handle, &mut repo.result);
+                    repo_failure(repo, run)?;
+                }
+                return Ok((Schedule::Sequential, repositories));
+            };
+
+            for (handle, repo) in handles.iter().zip(&mut repositories) {
+                let prepared =
+                    prepare_perform(handle, &mut repo.result).and_then(|stage| match stage {
+                        PerformStage::Remote => prepare_remote_records(handle, &mut repo.result),
+                        // A callback may change the handle's settings during preparation.
+                        PerformStage::Done => Ok(RecordPlan::default()),
+                        PerformStage::Local => {
+                            use_local(handle, &mut repo.result).map(|()| RecordPlan::default())
+                        }
+                    });
+                // The signature helper currently wraps a download failure as BadGpg.
+                if downloader::LR_INTERRUPT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    return Err(LrError::new(LrRc::Interrupted, "Interrupted by SIGINT"));
+                }
+                match prepared {
+                    Ok(plan) => repo.plan = plan,
+                    Err(e) => repo_failure(repo, Err(e))?,
+                }
+            }
+
+            if !independent_records(&repositories, &roots) {
+                // No replay of mirror/index downloads or their callbacks.
+                for repo in &mut repositories {
+                    let run =
+                        download_repo_metadata(std::mem::take(&mut repo.plan), &mut repo.result);
+                    repo_failure(repo, run)?;
+                }
+                return Ok((Schedule::PreparedSequential, repositories));
+            }
+
+            // Take one record per repository per round. Keep the first actual
+            // record first: curl multi snapshots its handle's original limits.
+            let mut pending = VecDeque::new();
+            for (index, repo) in repositories.iter_mut().enumerate() {
+                let plan = std::mem::take(&mut repo.plan);
+                let mut records = plan.targets.into_iter().zip(plan.paths).peekable();
+                if records.peek().is_some() {
+                    pending.push_back((index, records));
+                }
+            }
+            let mut targets = Vec::new();
+            let mut owners = Vec::new();
+            while let Some((index, mut records)) = pending.pop_front() {
+                let (target, path) = records.next().unwrap();
+                targets.push(target);
+                owners.push((index, path));
+                if records.peek().is_some() {
+                    pending.push_back((index, records));
+                }
+            }
+            if !targets.is_empty() {
+                download_records(&mut targets)?;
+            }
+            for (target, (index, path)) in targets.iter().zip(owners) {
+                let repo = &mut repositories[index];
+                apply_record(target, &path, &mut repo.result, &mut repo.record_errors);
+            }
+            for repo in &mut repositories {
+                if repo.error.is_none() {
+                    repo.error = record_errors(std::mem::take(&mut repo.record_errors)).err();
+                }
+            }
+            Ok((Schedule::Shared, repositories))
+        }
+
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const BODY: &str = "hello";
+        const RECORD_DELAY: Duration = Duration::from_millis(30);
+
+        fn index() -> String {
+            let mut xml = "<repomd>".to_string();
+            for name in ["a", "b", "alias", "missing", "baddigest"] {
+                let href = if name == "alias" { "a" } else { name };
+                let digest = if name == "baddigest" {
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                } else {
+                    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                };
+                xml.push_str(&format!("<data type='{name}'><location href='repodata/{href}'/><checksum type='sha256'>{digest}</checksum></data>"));
+            }
+            xml.push_str("</repomd>");
+            xml
+        }
+
+        #[derive(Default)]
+        struct Trace {
+            requests: Vec<String>,
+            peak_records: usize,
+            overlapped_distinct_repos: bool,
+        }
+
+        struct Server {
+            url: String,
+            trace: Arc<Mutex<Trace>>,
+            stop: Arc<AtomicBool>,
+            worker: Option<thread::JoinHandle<()>>,
+        }
+
+        impl Server {
+            fn start() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let trace = Arc::new(Mutex::new(Trace::default()));
+                let stop = Arc::new(AtomicBool::new(false));
+                let (events, stop_signal) = (trace.clone(), stop.clone());
+                let worker = thread::spawn(move || {
+                    let xml = index();
+                    let mut pending = VecDeque::<(Instant, TcpStream, String)>::new();
+                    while !stop_signal.load(Ordering::Relaxed) {
+                        while pending.front().is_some_and(|x| x.0 <= Instant::now()) {
+                            let (_, stream, path) = pending.pop_front().unwrap();
+                            if path.starts_with("/broken/") || path.ends_with("/missing") {
+                                reply(stream, "404 Not Found", "");
+                            } else {
+                                reply(stream, "200 OK", BODY);
+                            }
+                        }
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                stream
+                                    .set_read_timeout(Some(Duration::from_secs(2)))
+                                    .unwrap();
+                                stream
+                                    .set_write_timeout(Some(Duration::from_secs(2)))
+                                    .unwrap();
+                                let mut reader = BufReader::new(stream);
+                                let mut line = String::new();
+                                reader.read_line(&mut line).unwrap();
+                                let path = line.split_whitespace().nth(1).unwrap().to_string();
+                                loop {
+                                    line.clear();
+                                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                                        break;
+                                    }
+                                }
+                                let stream = reader.into_inner();
+                                let mut trace = events.lock().unwrap();
+                                trace.requests.push(path.clone());
+                                if path.ends_with("/repomd.xml") {
+                                    let body = if path.starts_with("/badparse/") {
+                                        "<repomd></wrong>"
+                                    } else {
+                                        &xml
+                                    };
+                                    reply(stream, "200 OK", body);
+                                } else if path.ends_with("/repomd.xml.asc") {
+                                    reply(stream, "404 Not Found", "");
+                                } else {
+                                    let base = path.split("/repodata/").next();
+                                    trace.overlapped_distinct_repos |= pending
+                                        .iter()
+                                        .any(|other| other.2.split("/repodata/").next() != base);
+                                    pending.push_back((
+                                        Instant::now() + RECORD_DELAY,
+                                        stream,
+                                        path,
+                                    ));
+                                    trace.peak_records = trace.peak_records.max(pending.len());
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("loopback accept: {e}"),
+                        }
+                    }
+                });
+                Self {
+                    url,
+                    trace,
+                    stop,
+                    worker: Some(worker),
+                }
+            }
+
+            fn handle(
+                &self,
+                dest: &Path,
+                base: &str,
+                types: &[&str],
+                parallel: i64,
+                per_mirror: i64,
+            ) -> RepoHandle {
+                let mut h = Handle::new().unwrap();
+                h.setopt(
+                    crate::handle::lro::PROXY,
+                    crate::handle::OptValue::Str(Some(String::new())),
+                )
+                .unwrap();
+                h.urls = Some(vec![format!("{}{base}", self.url)]);
+                h.destdir = Some(dest.to_str().unwrap().to_string());
+                h.repotype = crate::handle::repotype::YUMREPO;
+                h.checks |= LR_CHECK_CHECKSUM;
+                h.yumdlist = Some(types.iter().map(|s| s.to_string()).collect());
+                h.maxparalleldownloads = parallel;
+                h.maxdownloadspermirror = per_mirror;
+                Rc::new(RefCell::new(h))
+            }
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                self.worker.take().unwrap().join().unwrap();
+            }
+        }
+
+        fn reply(mut stream: TcpStream, status: &str, body: &str) {
+            // Cancellation can close a socket before the fixture sends its response.
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+
+        #[test]
+        fn overlaps_repositories_with_original_first_record_limits() {
+            for (parallel, per_mirror, expected_peak) in
+                [(1, 3, 1), (2, 3, 2), (3, 1, 2), (3, 3, 3)]
+            {
+                let server = Server::start();
+                let [filtered, a, b] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+                let handles = [
+                    server.handle(filtered.path(), "", &[], 8, 8),
+                    server.handle(a.path(), "", &["a", "b"], parallel, per_mirror),
+                    server.handle(b.path(), "", &["a"], 8, 8),
+                ];
+                let (schedule, results) = run(&handles, true).unwrap();
+                assert_eq!(schedule, Schedule::Shared);
+                assert!(results.iter().all(|repo| repo.error.is_none()));
+                assert!(results[0].result.repo.as_ref().unwrap().paths.is_empty());
+                for path in [
+                    a.path().join("repodata/a"),
+                    a.path().join("repodata/b"),
+                    b.path().join("repodata/a"),
+                ] {
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), BODY);
+                }
+                let trace = server.trace.lock().unwrap();
+                assert_eq!(trace.peak_records, expected_peak, "{:?}", trace.requests);
+                assert_eq!(
+                    trace
+                        .requests
+                        .iter()
+                        .filter(|p| p.ends_with("repomd.xml"))
+                        .count(),
+                    3
+                );
+                assert_eq!(handles[1].borrow().maxparalleldownloads, parallel);
+                assert_eq!(handles[1].borrow().maxdownloadspermirror, per_mirror);
+            }
+        }
+
+        #[test]
+        fn attributes_errors_and_never_queues_records_before_trust() {
+            let server = Server::start();
+            let [bad_sig, bad_parse, mixed, peer] =
+                std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let handles = [
+                server.handle(bad_sig.path(), "/unsigned", &["a"], 4, 4),
+                server.handle(bad_parse.path(), "/badparse", &["a"], 4, 4),
+                server.handle(mixed.path(), "/mixed", &["a", "missing", "baddigest"], 4, 4),
+                server.handle(peer.path(), "/peer", &["b"], 4, 4),
+            ];
+            {
+                let mut h = handles[0].borrow_mut();
+                h.checks |= LR_CHECK_GPG;
+                h.urls
+                    .as_mut()
+                    .unwrap()
+                    .push(format!("{}/backup", server.url));
+            }
+            let caller = thread::current().id();
+            let callback_calls = Rc::new(std::cell::Cell::new(0));
+            let weak = Rc::downgrade(&handles[2]);
+            let calls = callback_calls.clone();
+            handles[2].borrow_mut().hmf_closure =
+                Some(Rc::new(RefCell::new(move |_, _, _, metadata: String| {
+                    assert_eq!(thread::current().id(), caller);
+                    assert!(weak.upgrade().unwrap().try_borrow_mut().is_ok());
+                    assert!(matches!(metadata.as_str(), "missing" | "baddigest"));
+                    calls.set(calls.get() + 1);
+                    crate::handle::CbReturn::Abort
+                })));
+            let (schedule, results) = run(&handles, true).unwrap();
+            assert_eq!(schedule, Schedule::Shared);
+            assert_eq!(results[0].error.as_ref().unwrap().code, LrRc::BadGpg);
+            assert!(results[1].error.is_some());
+            let err = results[2].error.as_ref().unwrap();
+            assert_eq!(err.code, LrRc::Io);
+            assert!(err.msg.contains("repodata/missing") && err.msg.contains("repodata/baddigest"));
+            let mixed = results[2].result.repo.as_ref().unwrap();
+            assert!(mixed.path("a").is_some());
+            assert!(mixed.path("missing").is_none() && mixed.path("baddigest").is_none());
+            assert!(results[3].error.is_none());
+            assert!(results[3].result.repo.as_ref().unwrap().path("b").is_some());
+            assert_eq!(callback_calls.get(), 2);
+            let trace = server.trace.lock().unwrap();
+            assert!(trace
+                .requests
+                .iter()
+                .any(|p| p == "/unsigned/repodata/repomd.xml.asc"));
+            assert!(trace
+                .requests
+                .iter()
+                .filter(|p| p.starts_with("/unsigned/"))
+                .all(|p| { p.ends_with("/repomd.xml") || p.ends_with("/repomd.xml.asc") }));
+            assert_eq!(
+                trace
+                    .requests
+                    .iter()
+                    .filter(|p| p.starts_with("/badparse/"))
+                    .count(),
+                1
+            );
+            assert!(trace.requests.iter().all(|p| !p.starts_with("/backup/")));
+            assert!(trace.overlapped_distinct_repos);
+        }
+
+        #[test]
+        fn failed_record_mirror_retries_without_discarding_peer() {
+            let server = Server::start();
+            let [a, b] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let handles = [
+                server.handle(a.path(), "/broken", &["a"], 2, 1),
+                server.handle(b.path(), "/peer", &["b"], 8, 8),
+            ];
+            handles[0]
+                .borrow_mut()
+                .urls
+                .as_mut()
+                .unwrap()
+                .push(format!("{}/backup", server.url));
+            let (schedule, results) = run(&handles, true).unwrap();
+            assert_eq!(schedule, Schedule::Shared);
+            assert!(results.iter().all(|repo| repo.error.is_none()));
+            assert_eq!(
+                std::fs::read_to_string(a.path().join("repodata/a")).unwrap(),
+                BODY
+            );
+            let trace = server.trace.lock().unwrap();
+            let failed = trace
+                .requests
+                .iter()
+                .position(|p| p == "/broken/repodata/a")
+                .unwrap();
+            let retry = trace
+                .requests
+                .iter()
+                .position(|p| p == "/backup/repodata/a")
+                .unwrap();
+            assert!(failed < retry);
+            assert!(trace.overlapped_distinct_repos);
+            assert_eq!(trace.peak_records, 2);
+        }
+
+        #[test]
+        fn mirror_failure_callback_error_is_batch_fatal() {
+            let server = Server::start();
+            let [a, b] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let handles = [
+                server.handle(a.path(), "", &["missing"], 1, 1),
+                server.handle(b.path(), "", &["b"], 3, 3),
+            ];
+            handles[0].borrow_mut().hmf_closure = Some(Rc::new(RefCell::new(|_, _, _, _| {
+                crate::handle::CbReturn::Error
+            })));
+            let Err(error) = run(&handles, true) else {
+                panic!("callback error was not fatal")
+            };
+            assert_eq!(error.code, LrRc::CbInterrupted);
+            assert!(!b.path().join("repodata/b").exists());
+        }
+
+        #[test]
+        fn interrupted_shared_batch_leaves_unscheduled_peer_unwritten() {
+            // LR_INTERRUPT is process-wide; isolate the transfer from other tests.
+            const CHILD: &str = "LIBREPO_RECORD_BATCH_INTERRUPT_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "yum::tests::record_batch::interrupted_shared_batch_leaves_unscheduled_peer_unwritten"])
+                    .env(CHILD, "1")
+                    .output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            let server = Server::start();
+            let [a, b] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+            let handles = [
+                server.handle(a.path(), "/a", &["a"], 1, 1),
+                server.handle(b.path(), "/b", &["b"], 8, 8),
+            ];
+            let caller = thread::current().id();
+            let trace = server.trace.clone();
+            handles[0].borrow_mut().progress_closure =
+                Some(Rc::new(RefCell::new(move |_, _, _| {
+                    assert_eq!(thread::current().id(), caller);
+                    if trace
+                        .lock()
+                        .unwrap()
+                        .requests
+                        .iter()
+                        .any(|p| p == "/a/repodata/a")
+                    {
+                        downloader::LR_INTERRUPT.store(1, Ordering::SeqCst);
+                    }
+                    crate::handle::CbReturn::Ok
+                })));
+            let Err(error) = run(&handles, true) else {
+                panic!("interruption was not fatal")
+            };
+            assert_eq!(error.code, LrRc::Interrupted);
+            assert!(!b.path().join("repodata/b").exists());
+        }
+
+        #[test]
+        fn conflicting_handles_and_destinations_fall_back() {
+            let server = Server::start();
+            let parent = tempfile::tempdir().unwrap();
+            let a = parent.path().join("a");
+            let alias = parent.path().join("alias");
+            std::fs::create_dir(&a).unwrap();
+            std::os::unix::fs::symlink(&a, &alias).unwrap();
+            let h = server.handle(&a, "", &["a"], 3, 3);
+            assert!(independent_roots(&[h.clone(), h.clone()]).is_none());
+            let peer = server.handle(&alias, "", &["b"], 3, 3);
+            let (schedule, results) = run(&[h, peer], true).unwrap();
+            assert_eq!(schedule, Schedule::Sequential);
+            assert!(results.iter().all(|repo| repo.error.is_none()));
+            assert_eq!(server.trace.lock().unwrap().peak_records, 1);
+        }
+
+        #[test]
+        fn duplicate_record_destinations_fall_back_without_replaying_index() {
+            let server = Server::start();
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let handles = [
+                server.handle(a.path(), "/a", &["a", "alias"], 1, 1),
+                server.handle(b.path(), "/b", &["b"], 3, 3),
+            ];
+            let (schedule, results) = run(&handles, true).unwrap();
+            assert_eq!(schedule, Schedule::PreparedSequential);
+            assert!(results.iter().all(|repo| repo.error.is_none()));
+            let trace = server.trace.lock().unwrap();
+            assert_eq!(
+                trace
+                    .requests
+                    .iter()
+                    .filter(|p| p.ends_with("repomd.xml"))
+                    .count(),
+                2
+            );
+            assert_eq!(trace.peak_records, 1);
+        }
+
+        #[test]
+        #[ignore = "manual paired loopback timing; not a release benchmark"]
+        fn paired_record_stage_timing() {
+            for count in [1, 2, 4, 8] {
+                let mut samples = [Vec::new(), Vec::new()];
+                for pair in 0..11 {
+                    for share in [pair % 2 == 1, pair % 2 == 0] {
+                        let server = Server::start();
+                        let roots: Vec<_> =
+                            (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
+                        let handles: Vec<_> = roots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, root)| {
+                                server.handle(root.path(), &format!("/repo{i}"), &["a"], 3, 3)
+                            })
+                            .collect();
+                        let start = Instant::now();
+                        let (_, repos) = run(&handles, share).unwrap();
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                        assert!(repos.iter().all(|repo| repo.error.is_none()));
+                        assert_eq!(
+                            server.trace.lock().unwrap().peak_records,
+                            if share { count.min(3) } else { 1 }
+                        );
+                        if pair > 0 {
+                            samples[usize::from(share)].push(elapsed);
+                        }
+                    }
+                }
+                eprintln!("{count} repos: sequential/shared ms (paired) = {samples:.2?}");
+            }
+        }
+    }
 
     #[test]
     fn local_path_extraction() {
@@ -1063,6 +1717,115 @@ mod tests {
         assert_eq!(host_of("http://foo.bar/x").unwrap(), "foo.bar");
         assert_eq!(host_of("http://foo.bar:8080/x").unwrap(), "foo.bar");
         assert!(host_of("file:///x").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_refresh_fds(gpg: bool) {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let dest_path = dest.path().canonicalize().unwrap();
+        std::fs::create_dir(source.path().join("repodata")).unwrap();
+        std::fs::write(
+            source.path().join("repodata/repomd.xml"),
+            b"<repomd><revision>1</revision></repomd>",
+        )
+        .unwrap();
+
+        let mut handle = Handle::new().unwrap();
+        handle.urls = Some(vec![format!("file://{}", source.path().display())]);
+        handle.destdir = Some(dest_path.to_str().unwrap().to_string());
+        handle.repotype = crate::handle::repotype::YUMREPO;
+        if gpg {
+            handle.checks |= LR_CHECK_GPG;
+        }
+        let handle = Rc::new(RefCell::new(handle));
+        let mut result = ResultObj::default();
+        let refresh = perform(&handle, &mut result);
+        assert!(dest_path.join("repodata/repomd.xml").is_file());
+        if gpg {
+            // No signature at the source: the destination .asc was opened and then unlinked.
+            let err = refresh.unwrap_err();
+            assert_eq!(err.code, LrRc::BadGpg);
+            assert!(
+                err.msg.contains("signature is not available"),
+                "{}",
+                err.msg
+            );
+            assert!(!dest_path.join("repodata/repomd.xml.asc").exists());
+        } else {
+            refresh.unwrap();
+        }
+
+        // Linux appends " (deleted)" to an unlinked file's fd symlink target.
+        // Both existing and unlinked metadata files still have the private destination prefix.
+        let mut leaked = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            match std::fs::read_link(entry.unwrap().path()) {
+                Ok(path) if path.starts_with(&dest_path) => leaked.push(path),
+                Ok(_) => {}
+                // Another test may close an unrelated fd while we scan.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => panic!("cannot inspect fd: {err}"),
+            }
+        }
+        assert!(leaked.is_empty(), "leaked metadata fds: {leaked:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_closes_metadata_fd_on_success() {
+        check_refresh_fds(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_closes_metadata_fds_on_signature_download_failure() {
+        check_refresh_fds(true);
+    }
+
+    #[test]
+    fn downloaded_mirror_sources_remain_open_for_copying() {
+        let sources = tempfile::tempdir().unwrap();
+        let mirrorlist = sources.path().join("mirrorlist");
+        std::fs::write(&mirrorlist, "# two mirrors\nhttps://one.example/repo/\nftp://two.example/repo/\n")
+            .unwrap();
+        let metalink = sources.path().join("metalink.xml");
+        std::fs::write(
+            &metalink,
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<metalink version="3.0" xmlns="http://www.metalinker.org/">
+  <files>
+    <file name="repomd.xml">
+      <size>3089</size>
+      <resources maxconnections="1">
+        <url protocol="https" type="https" location="PT" preference="90">https://three.example/repo/repodata/repomd.xml</url>
+      </resources>
+    </file>
+  </files>
+</metalink>
+"#,
+        )
+        .unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let mut handle = Handle::new().unwrap();
+        handle.destdir = Some(dest.path().to_str().unwrap().to_string());
+        handle.mirrorlisturl = Some(format!("file://{}", mirrorlist.display()));
+        handle.metalinkurl = Some(format!("file://{}", metalink.display()));
+        let handle = Rc::new(RefCell::new(handle));
+
+        prepare_mirrorlist_source(&handle, None, &[]).unwrap();
+        prepare_metalink_source(&handle, None, &[]).unwrap();
+        let mut repo = YumRepo::default();
+        store_mirrorlist_files(&handle.borrow(), &mut repo).unwrap();
+        copy_metalink_content(&handle.borrow(), &mut repo).unwrap();
+        assert_eq!(
+            std::fs::read(repo.mirrorlist.unwrap()).unwrap(),
+            std::fs::read(mirrorlist).unwrap(),
+        );
+        assert_eq!(
+            std::fs::read(repo.metalink.unwrap()).unwrap(),
+            std::fs::read(metalink).unwrap(),
+        );
     }
 
     /// Full local perform flow against a generated repository.
