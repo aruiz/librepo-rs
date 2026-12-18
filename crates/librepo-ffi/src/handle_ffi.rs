@@ -731,7 +731,9 @@ pub unsafe extern "C" fn lr_handle_perform(
 ) -> glib_ffi::gboolean {
     if std::env::var_os("LR_DEBUG_FFI").is_some() {
         let state = unsafe { handle_state(handle) };
-        let mirrors = state.map(|s| s.borrow().internal_mirrorlist.len()).unwrap_or(usize::MAX);
+        let mirrors = state
+            .map(|s| s.borrow().internal_mirrorlist.len())
+            .unwrap_or(usize::MAX);
         eprintln!("TRACE perform: handle={:p} mirrors={}", handle, mirrors);
     }
     let domain = rcodes_ffi::lr_yum_error_quark();
@@ -742,15 +744,28 @@ pub unsafe extern "C" fn lr_handle_perform(
         if result.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No result argument passed"));
         }
+        let (update, fetchmirrors) = {
+            let handle = state.borrow();
+            (handle.update, handle.fetchmirrors)
+        };
+        let mut core_result = unsafe { (*result).take_core_result() };
+        let already_used = core_result.repo.is_some() || core_result.repomd.is_some();
+        let outcome = yum::perform(&state, &mut core_result);
+
         let rstate = unsafe { &mut *result };
-
-        // Run the core perform against the core result view
-        let mut core_result = rstate.take_core_result();
-        yum::perform(&state, &mut core_result)?;
-
-        // Rebuild the C views for getinfo
-        rstate.store_core_result(core_result);
-        Ok(())
+        if fetchmirrors
+            || (!update && already_used)
+            || matches!(&outcome, Err(e) if e.code == LrRc::IncompleteResult)
+        {
+            // Mirror-only performs and freshness rejections do not modify
+            // the result. Keep any C pointers already handed out.
+            rstate.core = core_result;
+        } else {
+            // An update or a fresh perform may have changed the result even
+            // on failure. Publish that state, but invalidate previous views.
+            rstate.store_core_result(core_result);
+        }
+        outcome
     })
 }
 
@@ -838,7 +853,6 @@ pub unsafe extern "C" fn lr_result_free(result: *mut crate::targets::LrResultSta
         return;
     }
     unsafe {
-        (*result).clear();
         drop(Box::from_raw(result));
     }
 }
@@ -857,13 +871,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_repo(
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
         }
         let rstate = unsafe { &mut *result };
-        std::ptr::write_unaligned(
-            out,
-            match rstate.c_repo.as_mut() {
-                Some(repo) => &mut **repo as *mut LrYumRepo,
-                None => std::ptr::null_mut(),
-            },
-        );
+        unsafe { std::ptr::write_unaligned(out, rstate.ensure_repo_view()) };
         Ok(())
     })
 }
@@ -882,13 +890,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_repomd(
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
         }
         let rstate = unsafe { &mut *result };
-        std::ptr::write_unaligned(
-            out,
-            match rstate.c_repomd.as_mut() {
-                Some(repomd) => &mut **repomd as *mut LrYumRepoMd,
-                None => std::ptr::null_mut(),
-            },
-        );
+        unsafe { std::ptr::write_unaligned(out, rstate.ensure_repomd_view()) };
         Ok(())
     })
 }
@@ -906,7 +908,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_timestamp(
         if result.is_null() || out.is_null() {
             return Err(LrError::new(LrRc::BadFuncArg, "No result specified"));
         }
-        let rstate = unsafe { &mut *result };
+        let rstate = unsafe { &*result };
         match &rstate.core.repomd {
             Some(repomd) => {
                 std::ptr::write_unaligned(out, repomd.highest_timestamp()?);
@@ -1090,4 +1092,291 @@ pub unsafe fn core_yum_repo_of(repo: *mut LrYumRepo) -> yum::YumRepo {
         }
     }
     view
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+    use crate::misc_ffi::lr_yum_repomd_get_age;
+    use crate::targets::LrResultState;
+    use librepo_core::handle::{lro, repotype};
+    use std::ffi::CString;
+    use std::ptr::{null, null_mut};
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        handle: *mut LrHandle,
+        result: *mut LrResultState,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("repodata")).unwrap();
+            std::fs::write(
+                dir.path().join("repodata/repomd.xml"),
+                r#"
+                <repomd xmlns="http://linux.duke.edu/metadata/repo">
+                    <revision>test revision</revision>
+                    <tags><repo>first</repo><repo>second</repo><content>test</content>
+                      <distro cpeid="cpe:/o:test">Test OS</distro></tags>
+                    <data type="primary"><location href="repodata/primary"/>
+                      <timestamp>12</timestamp><size>1</size></data>
+                    <data type="other"><location href="repodata/other"/>
+                      <timestamp>42</timestamp><size>1</size></data>
+                </repomd>"#,
+            )
+            .unwrap();
+            for name in ["primary", "other"] {
+                std::fs::write(dir.path().join("repodata").join(name), b"x").unwrap();
+            }
+            unsafe {
+                let handle = lr_handle_init();
+                assert!(!handle.is_null());
+                let fixture = Self {
+                    dir,
+                    handle,
+                    result: lr_result_init(),
+                };
+                fixture.set_long(lro::LOCAL, 1);
+                fixture.set_long(lro::REPOTYPE, repotype::YUMREPO);
+                let url = CString::new(format!("file://{}", fixture.dir.path().display())).unwrap();
+                let urls = [url.as_ptr(), null()];
+                assert_eq!(
+                    rust_lr_handle_setopt_strv(handle, null_mut(), lro::URLS, urls.as_ptr()),
+                    1
+                );
+                fixture
+            }
+        }
+
+        fn set_long(&self, option: c_int, value: i64) {
+            assert_eq!(
+                unsafe { rust_lr_handle_setopt_long(self.handle, null_mut(), option, value as _) },
+                1
+            );
+        }
+
+        fn perform(&self, expected_error: Option<LrRc>) {
+            let mut err = null_mut();
+            let ok = unsafe { lr_handle_perform(self.handle, self.result, &mut err) };
+            if err.is_null() {
+                assert_eq!(expected_error, None);
+                assert_eq!(ok, 1);
+            } else {
+                let code = unsafe { (*err).code };
+                let message = unsafe { cstr((*err).message) };
+                unsafe { glib_ffi::g_error_free(err) };
+                assert_eq!(Some(code), expected_error.map(LrRc::code), "{message}");
+                assert_eq!(ok, 0);
+            }
+        }
+
+        fn views(&self) -> (bool, bool, bool) {
+            unsafe { (*self.result).materialized() }
+        }
+
+        fn repo(&self, option: c_int) -> *mut LrYumRepo {
+            let mut out = std::ptr::dangling_mut();
+            assert_eq!(
+                unsafe { rust_lr_result_getinfo_repo(self.result, null_mut(), option, &mut out) },
+                1
+            );
+            out
+        }
+
+        fn repomd(&self, option: c_int) -> *mut LrYumRepoMd {
+            let mut out = std::ptr::dangling_mut();
+            assert_eq!(
+                unsafe { rust_lr_result_getinfo_repomd(self.result, null_mut(), option, &mut out) },
+                1
+            );
+            out
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe {
+                lr_result_free(self.result);
+                lr_handle_free(self.handle);
+            }
+        }
+    }
+
+    // Values of the LrResultInfoOption aliases in result.h.
+    const YUM_REPO: c_int = 0;
+    const YUM_REPOMD: c_int = 1;
+    const RPMMD_REPO: c_int = 3;
+    const RPMMD_REPOMD: c_int = 4;
+    const EMPTY: (bool, bool, bool) = (false, false, false);
+
+    #[test]
+    fn lazy_result_views_are_independent_ordered_and_stable() {
+        for order in [
+            &[][..],
+            &[YUM_REPO],
+            &[YUM_REPOMD],
+            &[YUM_REPO, YUM_REPOMD],
+            &[YUM_REPOMD, YUM_REPO],
+        ] {
+            let fixture = Fixture::new();
+            assert!(fixture.repo(YUM_REPO).is_null());
+            assert!(fixture.repomd(YUM_REPOMD).is_null());
+            assert_eq!(fixture.views(), EMPTY);
+            fixture.perform(None);
+            // Make the repomd age distinguishable from the destdir fallback.
+            let original = fixture.dir.path().join("repodata/repomd.xml");
+            let renamed = original.with_file_name("actual.xml");
+            std::fs::rename(original, &renamed).unwrap();
+            unsafe {
+                (*fixture.result).core.repo.as_mut().unwrap().repomd =
+                    Some(renamed.to_str().unwrap().to_owned())
+            };
+            std::fs::File::open(&renamed)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            let age = unsafe { lr_yum_repomd_get_age(fixture.result) };
+            assert!(age > 1_000_000_000.0);
+            let mut timestamp = 0;
+            assert_eq!(
+                unsafe {
+                    rust_lr_result_getinfo_timestamp(fixture.result, null_mut(), 5, &mut timestamp)
+                },
+                1
+            );
+            assert_eq!(timestamp, 42);
+            assert_eq!(fixture.views(), EMPTY);
+
+            let (mut repo, mut md) = (null_mut(), null_mut());
+            for &option in order {
+                if option == YUM_REPO {
+                    repo = fixture.repo(option);
+                    assert!(!repo.is_null());
+                } else {
+                    md = fixture.repomd(option);
+                    assert!(!md.is_null());
+                }
+                assert_eq!(fixture.views(), (!repo.is_null(), !md.is_null(), true));
+            }
+            unsafe {
+                if !repo.is_null() {
+                    assert_eq!(fixture.repo(RPMMD_REPO), repo);
+                    assert_eq!(cstr((*repo).repomd), renamed.to_str().unwrap());
+                    let paths = (*repo).paths;
+                    assert_eq!(
+                        cstr((*(*paths).data.cast::<LrYumRepoPath>()).type_),
+                        "primary"
+                    );
+                    assert_eq!(
+                        cstr((*(*(*paths).next).data.cast::<LrYumRepoPath>()).type_),
+                        "other"
+                    );
+                    assert!((*(*paths).next).next.is_null());
+                }
+                if !md.is_null() {
+                    assert_eq!(fixture.repomd(RPMMD_REPOMD), md);
+                    assert_eq!(cstr((*md).revision), "test revision");
+                    let tags = (*md).repo_tags;
+                    assert_eq!(cstr((*tags).data.cast()), "first");
+                    assert_eq!(cstr((*(*tags).next).data.cast()), "second");
+                    assert_eq!(
+                        cstr(
+                            (*(*(*md).distro_tags)
+                                .data
+                                .cast::<crate::targets::LrYumDistroTag>())
+                            .cpeid
+                        ),
+                        "cpe:/o:test"
+                    );
+                    let records = (*md).records;
+                    let first = &*(*records).data.cast::<crate::targets::LrYumRepoMdRecord>();
+                    let second = &*(*(*records).next)
+                        .data
+                        .cast::<crate::targets::LrYumRepoMdRecord>();
+                    assert_eq!(cstr(first.type_), "primary");
+                    assert_eq!(cstr(second.type_), "other");
+                    assert_eq!(second.timestamp, 42);
+                    assert_ne!(first.chunk, (*md).chunk);
+                    assert_ne!(first.chunk, second.chunk);
+                }
+                assert!((lr_yum_repomd_get_age(fixture.result) - age).abs() < 5.0);
+                std::fs::remove_file(renamed).unwrap();
+                assert_eq!(lr_yum_repomd_get_age(fixture.result), -1.0);
+                if !order.is_empty() {
+                    lr_result_clear(fixture.result);
+                    lr_result_clear(fixture.result);
+                    assert_eq!(fixture.views(), EMPTY);
+                    assert_eq!(lr_yum_repomd_get_age(fixture.result), -1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn result_perform_reuse_update_failure_and_clear() {
+        let fixture = Fixture::new();
+        fixture.set_long(lro::UPDATE, 1);
+        fixture.perform(Some(LrRc::IncompleteResult));
+        assert_eq!(fixture.views(), EMPTY);
+        fixture.set_long(lro::UPDATE, 0);
+
+        let primary = [c"primary".as_ptr(), null()];
+        unsafe {
+            assert_eq!(
+                rust_lr_handle_setopt_strv(
+                    fixture.handle,
+                    null_mut(),
+                    lro::YUMDLIST,
+                    primary.as_ptr()
+                ),
+                1
+            );
+        }
+        fixture.perform(None);
+        let repo = fixture.repo(YUM_REPO);
+        let md = fixture.repomd(YUM_REPOMD);
+        assert!(unsafe { lr_yum_repo_path(repo, c"other".as_ptr()) }.is_null());
+        fixture.perform(Some(LrRc::AlreadyUsedResult));
+        assert_eq!(fixture.repo(YUM_REPO), repo);
+        assert_eq!(fixture.repomd(YUM_REPOMD), md);
+        fixture.set_long(lro::FETCHMIRRORS, 1);
+        fixture.perform(None);
+        assert_eq!(fixture.repo(YUM_REPO), repo);
+        assert_eq!(fixture.repomd(YUM_REPOMD), md);
+        fixture.set_long(lro::FETCHMIRRORS, 0);
+
+        fixture.set_long(lro::UPDATE, 1);
+        unsafe {
+            assert_eq!(
+                rust_lr_handle_setopt_strv(fixture.handle, null_mut(), lro::YUMDLIST, null()),
+                1
+            );
+        }
+        std::fs::remove_file(fixture.dir.path().join("repodata/other")).unwrap();
+        fixture.perform(Some(LrRc::IncompleteRepo));
+        assert_eq!(fixture.views(), EMPTY);
+        let repo = fixture.repo(YUM_REPO);
+        assert!(!unsafe { lr_yum_repo_path(repo, c"primary".as_ptr()) }.is_null());
+        assert!(unsafe { lr_yum_repo_path(repo, c"other".as_ptr()) }.is_null());
+        std::fs::write(fixture.dir.path().join("repodata/other"), b"x").unwrap();
+        fixture.perform(None);
+        assert_eq!(fixture.views(), EMPTY);
+        let repo = fixture.repo(YUM_REPO);
+        assert!(!unsafe { lr_yum_repo_path(repo, c"primary".as_ptr()) }.is_null());
+        assert!(!unsafe { lr_yum_repo_path(repo, c"other".as_ptr()) }.is_null());
+
+        unsafe { lr_result_clear(fixture.result) };
+        assert!(fixture.repo(YUM_REPO).is_null());
+        assert!(fixture.repomd(YUM_REPOMD).is_null());
+        fixture.perform(Some(LrRc::IncompleteResult));
+        fixture.set_long(lro::UPDATE, 0);
+        std::fs::remove_file(fixture.dir.path().join("repodata/repomd.xml")).unwrap();
+        fixture.perform(Some(LrRc::Io));
+        assert_eq!(fixture.views(), EMPTY);
+        assert!(!fixture.repo(YUM_REPO).is_null());
+        assert!(!fixture.repomd(YUM_REPOMD).is_null());
+        fixture.perform(Some(LrRc::AlreadyUsedResult));
+    }
 }

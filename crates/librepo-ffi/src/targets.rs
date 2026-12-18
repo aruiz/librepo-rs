@@ -14,6 +14,7 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::ptr::{self, NonNull};
 
 use crate::glib_ffi::{self, GError, GSList, GStringChunk};
 
@@ -47,233 +48,220 @@ pub struct LrHandle {
 pub struct LrResultState {
     /// Core result object.
     pub core: librepo_core::yum::ResultObj,
-    /// C-layout repo view (paths GSList etc.), rebuilt by perform.
-    pub c_repo: Option<Box<LrYumRepo>>,
-    /// C-layout repomd view.
-    pub c_repomd: Option<Box<LrYumRepoMd>>,
-    /// Chunk for the C repo view strings.
-    pub repo_chunk: *mut GStringChunk,
+    // Owned, stable addresses: repeated getters return raw pointers without
+    // creating unique references to objects already borrowed by C callers.
+    c_repo: Option<NonNull<LrYumRepo>>,
+    c_repomd: Option<NonNull<LrYumRepoMd>>,
+    // Shared by the two views; individual repomd records own separate chunks.
+    repo_chunk: *mut GStringChunk,
 }
 
 impl Default for LrResultState {
     fn default() -> Self {
-        LrResultState {
+        Self {
             core: Default::default(),
             c_repo: None,
             c_repomd: None,
-            repo_chunk: std::ptr::null_mut(),
+            repo_chunk: ptr::null_mut(),
         }
     }
 }
 
+impl Drop for LrResultState {
+    fn drop(&mut self) {
+        self.release_views();
+    }
+}
+
+unsafe extern "C" fn free_result_record(data: *mut c_void) {
+    let record = data.cast::<LrYumRepoMdRecord>();
+    if !record.is_null() {
+        if !(*record).chunk.is_null() {
+            glib_ffi::g_string_chunk_free((*record).chunk);
+        }
+        glib_ffi::g_free(data);
+    }
+}
+
 impl LrResultState {
-    pub fn new() -> LrResultState {
-        LrResultState::default()
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Drop the C views (strings live in the chunk / strdup'ed fields).
-    pub fn clear(&mut self) {
+    fn release_views(&mut self) {
         unsafe {
-            // NOTE on ownership: strings created by chunk_insert() live
-            // inside the GStringChunk and MUST NOT be individually freed;
-            // the chunk itself frees them all at once.
-            if std::env::var_os("LR_DEBUG_FFI").is_some() {
-                eprintln!("TRACE clear: enter c_repo={} c_repomd={} chunk={:?}",
-                    self.c_repo.is_some(), self.c_repomd.is_some(), self.repo_chunk);
-            }
+            // Only free list nodes and payload structs here, not chunk strings.
             if let Some(repo) = self.c_repo.take() {
-                let r: &LrYumRepo = &repo;
-                // path nodes are g_malloc'ed; their strings are chunk-owned
-                let mut cur = r.paths;
-                while !cur.is_null() {
-                    let rp = (*cur).data as *mut LrYumRepoPath;
-                    if !rp.is_null() {
-                        crate::glib_ffi::g_free(rp as *mut std::ffi::c_void);
-                    }
-                    let next = (*cur).next;
-                    crate::glib_ffi::g_slist_free_1(cur);
-                    cur = next;
-                }
-                // repomd/url/destdir/signature/mirrorlist/metalink: chunk-owned
-                if std::env::var_os("LR_DEBUG_FFI").is_some() {
-                    eprintln!("TRACE clear: c_repo freed");
-                }
+                let repo = Box::from_raw(repo.as_ptr());
+                glib_ffi::g_slist_free_full(repo.paths, Some(glib_ffi::g_free));
             }
             if let Some(repomd) = self.c_repomd.take() {
-                let rm: &LrYumRepoMd = &repomd;
-                // repo_tags/content_tags data are chunk strings: free shells only
-                for list in [rm.repo_tags, rm.content_tags] {
-                    let mut cur = list;
-                    while !cur.is_null() {
-                        let next = (*cur).next;
-                        crate::glib_ffi::g_slist_free_1(cur);
-                        cur = next;
-                    }
-                }
-                // distro nodes are g_malloc'ed; their strings are chunk-owned
-                let mut cur = rm.distro_tags;
-                while !cur.is_null() {
-                    let p = (*cur).data;
-                    let next = (*cur).next;
-                    crate::glib_ffi::g_slist_free_1(cur);
-                    if !p.is_null() {
-                        crate::glib_ffi::g_free(p);
-                    }
-                    cur = next;
-                }
-                // records own their own chunk + the node
-                let mut cur = rm.records;
-                while !cur.is_null() {
-                    let rec = (*cur).data as *mut LrYumRepoMdRecord;
-                    let next = (*cur).next;
-                    crate::glib_ffi::g_slist_free_1(cur);
-                    if !rec.is_null() {
-                        if std::env::var_os("LR_DEBUG_FFI").is_some() {
-                            eprintln!("TRACE clear: freeing record {:p} chunk {:p}", rec, (*rec).chunk);
-                        }
-                        if !(*rec).chunk.is_null() {
-                            crate::glib_ffi::g_string_chunk_free((*rec).chunk);
-                        }
-                        crate::glib_ffi::g_free(rec as *mut std::ffi::c_void);
-                    }
-                    cur = next;
-                }
-                // rm.chunk aliases self.repo_chunk (freed below)
+                let repomd = Box::from_raw(repomd.as_ptr());
+                glib_ffi::g_slist_free(repomd.repo_tags);
+                glib_ffi::g_slist_free(repomd.content_tags);
+                glib_ffi::g_slist_free_full(repomd.distro_tags, Some(glib_ffi::g_free));
+                glib_ffi::g_slist_free_full(repomd.records, Some(free_result_record));
             }
             if !self.repo_chunk.is_null() {
-                if std::env::var_os("LR_DEBUG_FFI").is_some() {
-                    eprintln!("TRACE clear: freeing chunk {:p}", self.repo_chunk);
-                }
-                crate::glib_ffi::g_string_chunk_free(self.repo_chunk);
-                self.repo_chunk = std::ptr::null_mut();
-            }
-            if std::env::var_os("LR_DEBUG_FFI").is_some() {
-                eprintln!("TRACE clear: done");
+                glib_ffi::g_string_chunk_free(std::mem::replace(
+                    &mut self.repo_chunk,
+                    ptr::null_mut(),
+                ));
             }
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.release_views();
         self.core = Default::default();
     }
 
     pub fn take_core_result(&mut self) -> librepo_core::yum::ResultObj {
-        self.clear();
         std::mem::take(&mut self.core)
     }
 
-    /// Rebuild the C views from a core result after a successful perform.
+    /// Publish the core result of a perform that may have changed it, even
+    /// when it failed partway through. Any previous C views are now stale.
     pub fn store_core_result(&mut self, core: librepo_core::yum::ResultObj) {
-        self.clear();
+        self.release_views();
         self.core = core;
-        self.rebuild_views();
     }
 
-    fn rebuild_views(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn materialized(&self) -> (bool, bool, bool) {
+        (
+            self.c_repo.is_some(),
+            self.c_repomd.is_some(),
+            !self.repo_chunk.is_null(),
+        )
+    }
+
+    fn ensure_chunk(chunk: &mut *mut GStringChunk) -> *mut GStringChunk {
+        if chunk.is_null() {
+            *chunk = unsafe { glib_ffi::g_string_chunk_new(0) };
+        }
+        *chunk
+    }
+
+    pub fn ensure_repo_view(&mut self) -> *mut LrYumRepo {
+        let Some(repo) = self.core.repo.as_ref() else {
+            return ptr::null_mut();
+        };
+        if let Some(view) = self.c_repo {
+            return view.as_ptr();
+        }
+        let chunk = Self::ensure_chunk(&mut self.repo_chunk);
         unsafe {
-            let chunk = crate::glib_ffi::g_string_chunk_new(0);
-            self.repo_chunk = chunk;
-
-            // Repo view
-            if let Some(repo) = &self.core.repo {
-                let mut view = Box::new(LrYumRepo {
-                    paths: std::ptr::null_mut(),
-                    repomd: std::ptr::null_mut(),
-                    url: std::ptr::null_mut(),
-                    destdir: std::ptr::null_mut(),
-                    signature: std::ptr::null_mut(),
-                    mirrorlist: std::ptr::null_mut(),
-                    metalink: std::ptr::null_mut(),
-                    use_zchunk: 0,
-                });
-                let mut paths = glib_ffi::GsListBuilder::default();
-                for p in &repo.paths {
-                    let cp = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoPath>())
-                        as *mut LrYumRepoPath;
-                    (*cp).type_ = crate::error::chunk_insert(chunk, &p.type_);
-                    (*cp).path = crate::error::chunk_insert(chunk, &p.path);
-                    paths.push(cp.cast());
-                }
-                view.paths = paths.finish();
-                view.repomd = crate::error::chunk_insert_opt(chunk, repo.repomd.as_deref());
-                view.url = crate::error::chunk_insert_opt(chunk, repo.url.as_deref());
-                view.destdir = crate::error::chunk_insert_opt(chunk, repo.destdir.as_deref());
-                view.signature = crate::error::chunk_insert_opt(chunk, repo.signature.as_deref());
-                view.mirrorlist = crate::error::chunk_insert_opt(chunk, repo.mirrorlist.as_deref());
-                view.metalink = crate::error::chunk_insert_opt(chunk, repo.metalink.as_deref());
-                view.use_zchunk = repo.use_zchunk as i32;
-                self.c_repo = Some(view);
+            let mut view = Box::new(LrYumRepo {
+                paths: std::ptr::null_mut(),
+                repomd: std::ptr::null_mut(),
+                url: std::ptr::null_mut(),
+                destdir: std::ptr::null_mut(),
+                signature: std::ptr::null_mut(),
+                mirrorlist: std::ptr::null_mut(),
+                metalink: std::ptr::null_mut(),
+                use_zchunk: 0,
+            });
+            let mut paths = glib_ffi::GsListBuilder::default();
+            for p in &repo.paths {
+                let cp = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoPath>())
+                    as *mut LrYumRepoPath;
+                (*cp).type_ = crate::error::chunk_insert(chunk, &p.type_);
+                (*cp).path = crate::error::chunk_insert(chunk, &p.path);
+                paths.push(cp.cast());
             }
+            view.paths = paths.finish();
+            view.repomd = crate::error::chunk_insert_opt(chunk, repo.repomd.as_deref());
+            view.url = crate::error::chunk_insert_opt(chunk, repo.url.as_deref());
+            view.destdir = crate::error::chunk_insert_opt(chunk, repo.destdir.as_deref());
+            view.signature = crate::error::chunk_insert_opt(chunk, repo.signature.as_deref());
+            view.mirrorlist = crate::error::chunk_insert_opt(chunk, repo.mirrorlist.as_deref());
+            view.metalink = crate::error::chunk_insert_opt(chunk, repo.metalink.as_deref());
+            view.use_zchunk = repo.use_zchunk as i32;
+            let view = NonNull::from(Box::leak(view));
+            self.c_repo = Some(view);
+            view.as_ptr()
+        }
+    }
 
-            // Repomd view
-            if let Some(repomd) = &self.core.repomd {
-                let rm_chunk = chunk;
-                let mut view = Box::new(LrYumRepoMd {
-                    revision: std::ptr::null_mut(),
-                    repoid: std::ptr::null_mut(),
-                    repoid_type: std::ptr::null_mut(),
-                    repo_tags: std::ptr::null_mut(),
-                    content_tags: std::ptr::null_mut(),
-                    distro_tags: std::ptr::null_mut(),
-                    records: std::ptr::null_mut(),
-                    chunk: rm_chunk,
-                });
-                view.revision = crate::error::chunk_insert_opt(rm_chunk, repomd.revision.as_deref());
-                view.repoid = crate::error::chunk_insert_opt(rm_chunk, repomd.repoid.as_deref());
-                view.repoid_type =
-                    crate::error::chunk_insert_opt(rm_chunk, repomd.repoid_type.as_deref());
+    pub fn ensure_repomd_view(&mut self) -> *mut LrYumRepoMd {
+        let Some(repomd) = self.core.repomd.as_ref() else {
+            return ptr::null_mut();
+        };
+        if let Some(view) = self.c_repomd {
+            return view.as_ptr();
+        }
+        let chunk = Self::ensure_chunk(&mut self.repo_chunk);
+        unsafe {
+            let mut view = Box::new(LrYumRepoMd {
+                revision: std::ptr::null_mut(),
+                repoid: std::ptr::null_mut(),
+                repoid_type: std::ptr::null_mut(),
+                repo_tags: std::ptr::null_mut(),
+                content_tags: std::ptr::null_mut(),
+                distro_tags: std::ptr::null_mut(),
+                records: std::ptr::null_mut(),
+                chunk: chunk,
+            });
+            view.revision = crate::error::chunk_insert_opt(chunk, repomd.revision.as_deref());
+            view.repoid = crate::error::chunk_insert_opt(chunk, repomd.repoid.as_deref());
+            view.repoid_type = crate::error::chunk_insert_opt(chunk, repomd.repoid_type.as_deref());
 
-                view.repo_tags = glib_ffi::gslist_from_iter(
-                    repomd
-                        .repo_tags
-                        .iter()
-                        .map(|t| crate::error::chunk_insert(rm_chunk, t).cast()),
-                );
-                view.content_tags = glib_ffi::gslist_from_iter(
-                    repomd
-                        .content_tags
-                        .iter()
-                        .map(|t| crate::error::chunk_insert(rm_chunk, t).cast()),
-                );
-                let mut distro = glib_ffi::GsListBuilder::default();
-                for d in &repomd.distro_tags {
-                    let cd = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumDistroTag>())
-                        as *mut LrYumDistroTag;
-                    (*cd).cpeid = crate::error::chunk_insert_opt(rm_chunk, d.cpeid.as_deref());
-                    (*cd).tag = crate::error::chunk_insert(rm_chunk, &d.tag);
-                    distro.push(cd.cast());
-                }
-                view.distro_tags = distro.finish();
-
-                let mut records = glib_ffi::GsListBuilder::default();
-                for r in &repomd.records {
-                    let rec_chunk = crate::glib_ffi::g_string_chunk_new(0);
-                    let cr = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoMdRecord>())
-                        as *mut LrYumRepoMdRecord;
-                    (*cr).type_ = crate::error::chunk_insert(rec_chunk, &r.type_);
-                    (*cr).location_href =
-                        crate::error::chunk_insert_opt(rec_chunk, r.location_href.as_deref());
-                    (*cr).location_base =
-                        crate::error::chunk_insert_opt(rec_chunk, r.location_base.as_deref());
-                    (*cr).checksum = crate::error::chunk_insert_opt(rec_chunk, r.checksum.as_deref());
-                    (*cr).checksum_type =
-                        crate::error::chunk_insert_opt(rec_chunk, r.checksum_type.as_deref());
-                    (*cr).checksum_open =
-                        crate::error::chunk_insert_opt(rec_chunk, r.checksum_open.as_deref());
-                    (*cr).checksum_open_type =
-                        crate::error::chunk_insert_opt(rec_chunk, r.checksum_open_type.as_deref());
-                    (*cr).header_checksum =
-                        crate::error::chunk_insert_opt(rec_chunk, r.header_checksum.as_deref());
-                    (*cr).header_checksum_type =
-                        crate::error::chunk_insert_opt(rec_chunk, r.header_checksum_type.as_deref());
-                    (*cr).timestamp = r.timestamp;
-                    (*cr).size = r.size;
-                    (*cr).size_open = r.size_open;
-                    (*cr).size_header = r.size_header;
-                    (*cr).db_version = r.db_version;
-                    (*cr).chunk = rec_chunk;
-                    records.push(cr.cast());
-                }
-                view.records = records.finish();
-                self.c_repomd = Some(view);
+            view.repo_tags = glib_ffi::gslist_from_iter(
+                repomd
+                    .repo_tags
+                    .iter()
+                    .map(|t| crate::error::chunk_insert(chunk, t).cast()),
+            );
+            view.content_tags = glib_ffi::gslist_from_iter(
+                repomd
+                    .content_tags
+                    .iter()
+                    .map(|t| crate::error::chunk_insert(chunk, t).cast()),
+            );
+            let mut distro = glib_ffi::GsListBuilder::default();
+            for d in &repomd.distro_tags {
+                let cd = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumDistroTag>())
+                    as *mut LrYumDistroTag;
+                (*cd).cpeid = crate::error::chunk_insert_opt(chunk, d.cpeid.as_deref());
+                (*cd).tag = crate::error::chunk_insert(chunk, &d.tag);
+                distro.push(cd.cast());
             }
+            view.distro_tags = distro.finish();
+
+            let mut records = glib_ffi::GsListBuilder::default();
+            for r in &repomd.records {
+                let rec_chunk = crate::glib_ffi::g_string_chunk_new(0);
+                let cr = crate::glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoMdRecord>())
+                    as *mut LrYumRepoMdRecord;
+                (*cr).type_ = crate::error::chunk_insert(rec_chunk, &r.type_);
+                (*cr).location_href =
+                    crate::error::chunk_insert_opt(rec_chunk, r.location_href.as_deref());
+                (*cr).location_base =
+                    crate::error::chunk_insert_opt(rec_chunk, r.location_base.as_deref());
+                (*cr).checksum = crate::error::chunk_insert_opt(rec_chunk, r.checksum.as_deref());
+                (*cr).checksum_type =
+                    crate::error::chunk_insert_opt(rec_chunk, r.checksum_type.as_deref());
+                (*cr).checksum_open =
+                    crate::error::chunk_insert_opt(rec_chunk, r.checksum_open.as_deref());
+                (*cr).checksum_open_type =
+                    crate::error::chunk_insert_opt(rec_chunk, r.checksum_open_type.as_deref());
+                (*cr).header_checksum =
+                    crate::error::chunk_insert_opt(rec_chunk, r.header_checksum.as_deref());
+                (*cr).header_checksum_type =
+                    crate::error::chunk_insert_opt(rec_chunk, r.header_checksum_type.as_deref());
+                (*cr).timestamp = r.timestamp;
+                (*cr).size = r.size;
+                (*cr).size_open = r.size_open;
+                (*cr).size_header = r.size_header;
+                (*cr).db_version = r.db_version;
+                (*cr).chunk = rec_chunk;
+                records.push(cr.cast());
+            }
+            view.records = records.finish();
+            let view = NonNull::from(Box::leak(view));
+            self.c_repomd = Some(view);
+            view.as_ptr()
         }
     }
 }

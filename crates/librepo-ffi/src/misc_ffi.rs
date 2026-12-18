@@ -1035,17 +1035,20 @@ pub unsafe extern "C" fn lr_yum_repomd_get_age(result: *mut crate::targets::LrRe
 }
 
 impl crate::targets::LrResultState {
-    unsafe fn core_result_age(&self) -> f64 {
-        // Reconstruct enough of the core result to compute the age
-        let repo = self
-            .c_repo
-            .as_ref()
-            .map(|r| unsafe { cstr(r.repomd) })
-            .or_else(|| self.core.destdir.clone().map(|d| {
-                librepo_core::util::pathconcat(&[&d, "repodata/repomd.xml"])
-            }));
-        match repo {
-            Some(p) => match std::fs::metadata(&p) {
+    fn core_result_age(&self) -> f64 {
+        let fallback;
+        let path = if let Some(repo) = &self.core.repo {
+            repo.repomd.as_deref()
+        } else {
+            fallback = self
+                .core
+                .destdir
+                .as_deref()
+                .map(|dir| librepo_core::util::pathconcat(&[dir, "repodata/repomd.xml"]));
+            fallback.as_deref()
+        };
+        match path {
+            Some(p) => match std::fs::metadata(p) {
                 Ok(meta) => {
                     let mtime = meta
                         .modified()
