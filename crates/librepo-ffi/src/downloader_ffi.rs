@@ -8,7 +8,7 @@
 //! FFI for downloader.h, downloadtarget.h, package_downloader.h and
 //! metadata_downloader.h.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_void};
 use std::rc::Rc;
 
@@ -955,6 +955,307 @@ pub unsafe extern "C" fn lr_download_package(
 // metadata_downloader.h
 // ---------------------------------------------------------------------------
 
+use crate::handle_ffi::{lr_yum_repo_free, lr_yum_repo_init};
+use crate::parsers_ffi::{lr_yum_repomd_free, lr_yum_repomd_init};
+use crate::targets::{
+    GList, LrYumDistroTag, LrYumRepo, LrYumRepoMd, LrYumRepoMdRecord, LrYumRepoPath,
+};
+use librepo_core::handle::{Handle, LR_CHECK_GPG};
+use librepo_core::repomd::{RepoMd, RepoMdRecord};
+use librepo_core::yum::{RecordCount, ResultObj, YumRepo, YumRepoPath};
+use std::ptr;
+
+extern "C" {
+    fn g_list_append(list: *mut GList, data: *mut c_void) -> *mut GList;
+    fn g_list_free_full(list: *mut GList, free_func: Option<unsafe extern "C" fn(*mut c_void)>);
+}
+
+// Standalone metadata views must be compatible with the public yum free
+// functions. LrResult's lazy views instead borrow its shared string chunk.
+unsafe fn metadata_repo_view(repo: &librepo_core::yum::YumRepo) -> *mut LrYumRepo {
+    unsafe {
+        let copy = |s: Option<&str>| s.map_or(ptr::null_mut(), |s| glib_ffi::strdup_rust(s));
+        let view = lr_yum_repo_init();
+        (*view).paths = glib_ffi::gslist_from_iter(
+            repo.paths
+                .iter()
+                .map(|path| metadata_path_view(path).cast()),
+        );
+        (*view).repomd = copy(repo.repomd.as_deref());
+        (*view).url = copy(repo.url.as_deref());
+        (*view).destdir = copy(repo.destdir.as_deref());
+        (*view).signature = copy(repo.signature.as_deref());
+        (*view).mirrorlist = copy(repo.mirrorlist.as_deref());
+        (*view).metalink = copy(repo.metalink.as_deref());
+        (*view).use_zchunk = i32::from(repo.use_zchunk);
+        view
+    }
+}
+
+unsafe fn metadata_path_view(path: &YumRepoPath) -> *mut LrYumRepoPath {
+    unsafe {
+        let item =
+            glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoPath>()).cast::<LrYumRepoPath>();
+        (*item).type_ = glib_ffi::strdup_rust(&path.type_);
+        (*item).path = glib_ffi::strdup_rust(&path.path);
+        item
+    }
+}
+
+unsafe fn metadata_repomd_view(repomd: &RepoMd) -> *mut LrYumRepoMd {
+    unsafe {
+        let view = lr_yum_repomd_init();
+        let chunk = (*view).chunk;
+        (*view).revision = chunk_insert_opt(chunk, repomd.revision.as_deref());
+        (*view).repoid = chunk_insert_opt(chunk, repomd.repoid.as_deref());
+        (*view).repoid_type = chunk_insert_opt(chunk, repomd.repoid_type.as_deref());
+        (*view).repo_tags = glib_ffi::gslist_from_iter(
+            repomd
+                .repo_tags
+                .iter()
+                .map(|tag| chunk_insert(chunk, tag).cast()),
+        );
+        (*view).content_tags = glib_ffi::gslist_from_iter(
+            repomd
+                .content_tags
+                .iter()
+                .map(|tag| chunk_insert(chunk, tag).cast()),
+        );
+        (*view).distro_tags = glib_ffi::gslist_from_iter(repomd.distro_tags.iter().map(|tag| {
+            let item =
+                glib_ffi::g_malloc0(std::mem::size_of::<LrYumDistroTag>()).cast::<LrYumDistroTag>();
+            (*item).cpeid = chunk_insert_opt(chunk, tag.cpeid.as_deref());
+            (*item).tag = chunk_insert(chunk, &tag.tag);
+            item.cast()
+        }));
+        (*view).records = glib_ffi::gslist_from_iter(repomd.records.iter().map(|record| {
+            let item = glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoMdRecord>())
+                .cast::<LrYumRepoMdRecord>();
+            let chunk = glib_ffi::g_string_chunk_new(0);
+            item.write(LrYumRepoMdRecord {
+                type_: chunk_insert(chunk, &record.type_),
+                location_href: chunk_insert_opt(chunk, record.location_href.as_deref()),
+                location_base: chunk_insert_opt(chunk, record.location_base.as_deref()),
+                checksum: chunk_insert_opt(chunk, record.checksum.as_deref()),
+                checksum_type: chunk_insert_opt(chunk, record.checksum_type.as_deref()),
+                checksum_open: chunk_insert_opt(chunk, record.checksum_open.as_deref()),
+                checksum_open_type: chunk_insert_opt(chunk, record.checksum_open_type.as_deref()),
+                header_checksum: chunk_insert_opt(chunk, record.header_checksum.as_deref()),
+                header_checksum_type: chunk_insert_opt(
+                    chunk,
+                    record.header_checksum_type.as_deref(),
+                ),
+                timestamp: record.timestamp,
+                size: record.size,
+                size_open: record.size_open,
+                size_header: record.size_header,
+                db_version: record.db_version,
+                chunk,
+            });
+            item.cast()
+        }));
+        view
+    }
+}
+
+type MetadataProgress = Rc<RefCell<dyn FnMut(*mut c_void, f64, f64) -> CbReturn>>;
+type MetadataMirror = Rc<RefCell<dyn FnMut(*mut c_void, String, String, String) -> CbReturn>>;
+
+struct MetadataHandleOverride<'a> {
+    handle: &'a RefCell<Handle>,
+    home: Option<String>,
+    user_cb: Option<*mut c_void>,
+    user_data: *mut c_void,
+    hmfcb: Option<*mut c_void>,
+    progress: Option<MetadataProgress>,
+    mirror: Option<MetadataMirror>,
+    progress_error: Rc<Cell<bool>>,
+}
+
+impl<'a> MetadataHandleOverride<'a> {
+    unsafe fn install(handle: &'a RefCell<Handle>, target: *mut LrMetadataTarget) -> Self {
+        let (progress, mirror, data, home) = unsafe {
+            (
+                (*target).progresscb,
+                (*target).mirrorfailurecb,
+                (*target).cbdata,
+                cstr_opt((*target).gnupghomedir),
+            )
+        };
+        let progress_error = Rc::new(Cell::new(false));
+        let mut h = handle.borrow_mut();
+        let saved = Self {
+            handle,
+            home: std::mem::replace(&mut h.gnupghomedir, home),
+            user_cb: std::mem::replace(&mut h.user_cb, progress.map(|f| f as *mut c_void)),
+            user_data: std::mem::replace(&mut h.user_data, data),
+            hmfcb: h.hmfcb.take(),
+            progress: h.progress_closure.take(),
+            mirror: h.hmf_closure.take(),
+            progress_error: Rc::clone(&progress_error),
+        };
+        // Metadata callbacks (including NULL slots) override handle callbacks.
+        // Capture userdata once. The three-argument mirror callback is not a
+        // valid raw LRO_HMFCB; only install it through an adapter.
+        h.progress_closure = progress.map(|progress| {
+            let progress_error = Rc::clone(&progress_error);
+            Rc::new(RefCell::new(move |_: *mut c_void, total, now| {
+                let rc = CbReturn::from_int(unsafe { progress(data, total, now) });
+                if rc == CbReturn::Error {
+                    progress_error.set(true);
+                }
+                rc
+            })) as MetadataProgress
+        });
+        h.hmf_closure = mirror.map(|mirror| {
+            Rc::new(RefCell::new(
+                move |_: *mut c_void, msg: String, url: String, _: String| {
+                    let msg = std::ffi::CString::new(msg).unwrap_or_default();
+                    let url = std::ffi::CString::new(url).unwrap_or_default();
+                    let rc =
+                        CbReturn::from_int(unsafe { mirror(data, msg.as_ptr(), url.as_ptr()) });
+                    if rc == CbReturn::Error {
+                        // The downloader reports the mirror callback's error in
+                        // preference to the original transfer error.
+                        progress_error.set(false);
+                    }
+                    rc
+                },
+            )) as MetadataMirror
+        });
+        saved
+    }
+}
+
+impl Drop for MetadataHandleOverride<'_> {
+    fn drop(&mut self) {
+        let mut h = self.handle.borrow_mut();
+        h.gnupghomedir = self.home.take();
+        h.user_cb = self.user_cb;
+        h.user_data = self.user_data;
+        h.hmfcb = self.hmfcb;
+        h.progress_closure = self.progress.take();
+        h.hmf_closure = self.mirror.take();
+    }
+}
+
+unsafe fn publish_metadata_views(target: *mut LrMetadataTarget, result: &ResultObj) {
+    unsafe {
+        // Both slots own their contents. Preserve the address of a transferred
+        // object (or an earlier result), replacing its payload without leaking it.
+        if let Some(repo) = result.repo.as_ref() {
+            let fresh = metadata_repo_view(repo);
+            if (*target).repo.is_null() {
+                (*target).repo = fresh;
+            } else {
+                ptr::swap((*target).repo, fresh);
+                lr_yum_repo_free(fresh);
+            }
+        } else if (*target).repo.is_null() {
+            (*target).repo = lr_yum_repo_init();
+        }
+        if let Some(repomd) = result.repomd.as_ref() {
+            let fresh = metadata_repomd_view(repomd);
+            if (*target).repomd.is_null() {
+                (*target).repomd = fresh;
+            } else {
+                ptr::swap((*target).repomd, fresh);
+                lr_yum_repomd_free(fresh);
+            }
+        } else if (*target).repomd.is_null() {
+            (*target).repomd = lr_yum_repomd_init();
+        }
+    }
+}
+
+/// Snapshot only the fields needed to plan an update. The transferred C repomd
+/// remains the owner of the full parsed index, including its lists and strings.
+unsafe fn metadata_update_seed(
+    target: *mut LrMetadataTarget,
+    h: &Handle,
+) -> librepo_core::rcodes::LrResult<ResultObj> {
+    if h.local
+        || h.offline
+        || h.fetchmirrors
+        || h.fastestmirror
+        || h.checks & LR_CHECK_GPG != 0
+        || h.metalinkurl.is_some()
+        || h.mirrorlisturl.is_some()
+    {
+        return Err(LrError::new(
+            LrRc::IncompleteResult,
+            "Metadata update reuse requires an unsigned direct repository",
+        ));
+    }
+    let incomplete = || {
+        LrError::new(LrRc::IncompleteResult, "Metadata update requires a transferred repo and parsed repomd from an earlier download")
+    };
+    unsafe {
+        let repo = (*target).repo.as_ref().ok_or_else(incomplete)?;
+        let repomd = (*target).repomd.as_ref().ok_or_else(incomplete)?;
+        let destdir = cstr_opt(repo.destdir)
+            .filter(|dir| !dir.is_empty())
+            .ok_or_else(incomplete)?;
+        if cstr(repo.repomd).is_empty() {
+            return Err(incomplete());
+        }
+        let mut paths = Vec::new();
+        let mut node = repo.paths;
+        while let Some(entry) = node.as_ref() {
+            let path = &*entry.data.cast::<LrYumRepoPath>();
+            paths.push(YumRepoPath {
+                type_: cstr(path.type_),
+                path: cstr(path.path),
+            });
+            node = entry.next;
+        }
+        let mut records = Vec::new();
+        let mut node = repomd.records;
+        while let Some(entry) = node.as_ref() {
+            let record = &*entry.data.cast::<LrYumRepoMdRecord>();
+            records.push(RepoMdRecord {
+                type_: cstr(record.type_),
+                location_href: cstr_opt(record.location_href),
+                location_base: cstr_opt(record.location_base),
+                checksum: cstr_opt(record.checksum),
+                checksum_type: cstr_opt(record.checksum_type),
+                ..Default::default()
+            });
+            node = entry.next;
+        }
+        Ok(ResultObj {
+            destdir: Some(destdir),
+            repo: Some(YumRepo {
+                paths,
+                ..Default::default()
+            }),
+            repomd: Some(RepoMd {
+                records,
+                ..Default::default()
+            }),
+        })
+    }
+}
+
+unsafe fn publish_metadata_update(repo: *mut LrYumRepo, paths: &[YumRepoPath]) {
+    unsafe {
+        // Core only changes a path in place or appends a new one. Keep the
+        // original nodes, unchanged strings, and all other repo fields.
+        let mut tail = &mut (*repo).paths;
+        let mut paths = paths.iter();
+        while let Some(entry) = tail.as_mut() {
+            let path = paths.next().unwrap();
+            let stored = &mut *entry.data.cast::<LrYumRepoPath>();
+            if cstr(stored.path) != path.path {
+                glib_ffi::g_free(stored.path.cast());
+                stored.path = glib_ffi::strdup_rust(&path.path);
+            }
+            tail = &mut entry.next;
+        }
+        *tail = glib_ffi::gslist_from_iter(paths.map(|path| metadata_path_view(path).cast()));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_metadatatarget_new(
     handle: *mut LrHandle,
@@ -965,8 +1266,10 @@ pub unsafe extern "C" fn lr_metadatatarget_new(
 ) -> *mut LrMetadataTarget {
     unsafe {
         let chunk = glib_ffi::g_string_chunk_new(0);
-        let t = glib_ffi::g_malloc0(std::mem::size_of::<LrMetadataTarget>())
-            as *mut LrMetadataTarget;
+        let t =
+            glib_ffi::g_malloc0(std::mem::size_of::<LrMetadataTarget>()) as *mut LrMetadataTarget;
+        // metadata_downloader.h transfers repo and repomd, not the handle or
+        // callback data. In particular these cannot be borrowed LrResult views.
         (*t).handle = handle;
         (*t).repo = repo;
         (*t).repomd = repomd;
@@ -1008,7 +1311,7 @@ pub unsafe extern "C" fn lr_metadatatarget_new2(
             (*t).progresscb = progresscb;
             (*t).mirrorfailurecb = mirror_failure_cb;
             (*t).endcb = endcb;
-            (*t).gnupghomedir = chunk_insert((*t).chunk, &cstr(gnupghomedir));
+            (*t).gnupghomedir = chunk_insert_opt((*t).chunk, cstr_opt(gnupghomedir).as_deref());
         }
     }
     t
@@ -1020,6 +1323,9 @@ pub unsafe extern "C" fn lr_metadatatarget_free(target: *mut LrMetadataTarget) {
         return;
     }
     unsafe {
+        g_list_free_full((*target).err, Some(glib_ffi::g_free));
+        lr_yum_repo_free((*target).repo);
+        lr_yum_repomd_free((*target).repomd);
         if !(*target).chunk.is_null() {
             glib_ffi::g_string_chunk_free((*target).chunk);
         }
@@ -1032,9 +1338,9 @@ pub unsafe extern "C" fn lr_download_metadata(
     targets: *mut GSList,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    // Multi-repo metadata download: per metadata target, run the perform
-    // flow and accumulate errors into the target's err list.
-    let domain = rcodes_ffi::lr_yum_error_quark();
+    // Repositories run sequentially; only records of the current target use
+    // the existing per-repo transfer engine.
+    let domain = downloader_domain();
     guard_bool(err, domain, || {
         let mtargets: Vec<*mut LrMetadataTarget> = unsafe {
             let mut v = Vec::new();
@@ -1047,31 +1353,691 @@ pub unsafe extern "C" fn lr_download_metadata(
         };
         for mt in mtargets {
             unsafe {
-                let m = &mut *mt;
-                if m.handle.is_null() {
+                if mt.is_null() || (*mt).handle.is_null() {
                     continue;
                 }
-                let state = match core_handle_rc_of(m.handle) {
-                    Some(s) => s,
-                    None => continue,
+                let Some(state) = core_handle_rc_of((*mt).handle) else {
+                    continue;
                 };
-                let mut core_result = librepo_core::yum::ResultObj::default();
-                if let Err(e) = librepo_core::yum::perform(&state, &mut core_result) {
-                    let node = glib_ffi::g_malloc0(std::mem::size_of::<crate::targets::GList>())
-                        as *mut crate::targets::GList;
-                    (*node).data =
-                        crate::error::static_cstr(&e.msg) as *mut c_void;
-                    (*node).next = m.err;
-                    (*node).prev = std::ptr::null_mut();
-                    if !m.err.is_null() {
-                        (*m.err).prev = node;
+                (*mt).repomd_records_to_download = 0;
+                (*mt).repomd_records_downloaded = 0;
+                let end = (*mt).endcb;
+                let data = (*mt).cbdata;
+                let mut result = ResultObj::default();
+                let update = state.borrow().update;
+                let (run, progress_error) = {
+                    // Restore before the terminal callback: it may inspect or
+                    // configure the same handle for a follow-up call.
+                    let callbacks = MetadataHandleOverride::install(&state, mt);
+                    let run = (|| {
+                        if update {
+                            result = metadata_update_seed(mt, &state.borrow())?;
+                        }
+                        let counts = Rc::new(move |count| match count {
+                            RecordCount::Planned(n) => {
+                                (*mt).repomd_records_to_download =
+                                    c_int::try_from(n).unwrap_or(c_int::MAX);
+                            }
+                            // The public completion count follows the end-callback
+                            // path; a legacy target without endcb only gets planned.
+                            RecordCount::Completed(n) if end.is_some() => {
+                                (*mt).repomd_records_downloaded =
+                                    c_int::try_from(n).unwrap_or(c_int::MAX);
+                            }
+                            RecordCount::Completed(_) => {}
+                        });
+                        librepo_core::yum::perform_metadata(&state, &mut result, counts)
+                    })();
+                    (run, callbacks.progress_error.get())
+                };
+                // No Rust borrows of the target or handle may span the callback.
+                let (status, message) = match run {
+                    Ok(()) => {
+                        if update {
+                            publish_metadata_update(
+                                (*mt).repo,
+                                &result.repo.as_ref().unwrap().paths,
+                            );
+                        } else {
+                            publish_metadata_views(mt, &result);
+                        }
+                        (0, c"Successfully downloaded".as_ptr()) // LR_TRANSFER_SUCCESSFUL
                     }
-                    m.err = node;
+                    Err(mut e) => {
+                        let message = glib_ffi::strdup_rust(&e.msg);
+                        (*mt).err = g_list_append((*mt).err, message.cast());
+                        if progress_error && matches!(e.code, LrRc::Curl | LrRc::CbInterrupted) {
+                            // A progress LR_CB_ERROR aborts the batch, but the
+                            // public downloader reports the curl callback error.
+                            e.code = LrRc::Curl;
+                            return Err(e);
+                        }
+                        if matches!(
+                            e.code,
+                            LrRc::Interrupted | LrRc::CbInterrupted | LrRc::CurlM
+                        ) {
+                            return Err(e);
+                        }
+                        (2, message.cast_const()) // LR_TRANSFER_ERROR (public C enum)
+                    }
+                };
+                if let Some(end) = end {
+                    if end(data, status, message) == CbReturn::Error as c_int {
+                        return Err(LrError::new(
+                            LrRc::CbInterrupted,
+                            "Interrupted by LR_CB_ERROR from end callback",
+                        ));
+                    }
                 }
             }
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod metadata_contract_tests {
+    use super::*;
+    use crate::handle_ffi::{lr_handle_free, lr_handle_init, lr_yum_repo_path};
+    use librepo_core::handle::{repotype, LR_CHECK_GPG};
+
+    struct Fixture {
+        source: tempfile::TempDir,
+        dest: tempfile::TempDir,
+        handle: *mut LrHandle,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let source = tempfile::tempdir().unwrap();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::create_dir(source.path().join("repodata")).unwrap();
+            std::fs::write(source.path().join("repodata/primary"), "hello").unwrap();
+            let handle = unsafe { lr_handle_init() };
+            {
+                let state = unsafe { core_handle_rc_of(handle) }.unwrap();
+                let mut h = state.borrow_mut();
+                h.urls = Some(vec![format!("file://{}", source.path().display())]);
+                h.destdir = Some(dest.path().to_str().unwrap().to_string());
+                h.repotype = repotype::YUMREPO;
+                h.gnupghomedir = Some("/handle-home".into());
+            }
+            let fixture = Self {
+                source,
+                dest,
+                handle,
+            };
+            fixture.write_index("one");
+            fixture
+        }
+
+        fn write_index(&self, revision: &str) {
+            std::fs::write(self.source.path().join("repodata/repomd.xml"), format!(
+                "<repomd><revision>{revision}</revision><data type='primary'><location href='repodata/primary'/></data></repomd>"
+            )).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe { lr_handle_free(self.handle) };
+        }
+    }
+
+    #[derive(Default)]
+    struct EndTrace {
+        target: *mut LrMetadataTarget,
+        calls: Vec<(i32, String, String, String)>,
+        restored_home: Option<String>,
+        moved: bool,
+        destination: Option<std::path::PathBuf>,
+        abort_batch: bool,
+        counts: Vec<(i32, i32)>,
+        progress: Vec<(f64, f64, (i32, i32))>,
+        mirrors: Vec<(String, (i32, i32))>,
+        borrow_conflicts: usize,
+        owner: Option<std::thread::ThreadId>,
+        wrong_thread: bool,
+        progress_error: bool,
+        mirror_return: Option<CbReturn>,
+        cancel_records: bool,
+    }
+
+    unsafe fn record_callback(trace: &mut EndTrace) -> (i32, i32) {
+        unsafe {
+            trace.wrong_thread |= trace.owner != Some(std::thread::current().id());
+            let state = core_handle_rc_of((*trace.target).handle).unwrap();
+            trace.borrow_conflicts += usize::from(state.try_borrow_mut().is_err());
+            (
+                (*trace.target).repomd_records_to_download,
+                (*trace.target).repomd_records_downloaded,
+            )
+        }
+    }
+
+    unsafe extern "C" fn progress(data: *mut c_void, total: f64, now: f64) -> c_int {
+        let trace = unsafe { &mut *data.cast::<EndTrace>() };
+        let counts = unsafe { record_callback(trace) };
+        trace.progress.push((total, now, counts));
+        if trace.cancel_records && counts.0 > 0 && now > 0.0 {
+            lr_sigint_handler(libc::SIGINT);
+        }
+        if trace.progress_error && now > 0.0 {
+            CbReturn::Error as c_int
+        } else {
+            CbReturn::Ok as c_int
+        }
+    }
+
+    unsafe extern "C" fn mirror(data: *mut c_void, _: *const c_char, url: *const c_char) -> c_int {
+        let trace = unsafe { &mut *data.cast::<EndTrace>() };
+        let counts = unsafe { record_callback(trace) };
+        trace.mirrors.push((unsafe { cstr(url) }, counts));
+        trace.mirror_return.unwrap_or(CbReturn::Ok) as c_int
+    }
+
+    #[derive(Default)]
+    struct HandleTrace {
+        progress: usize,
+        mirrors: Vec<String>,
+    }
+
+    unsafe extern "C" fn handle_progress(data: *mut c_void, _: f64, _: f64) -> c_int {
+        unsafe { (*data.cast::<HandleTrace>()).progress += 1 };
+        CbReturn::Ok as c_int
+    }
+
+    unsafe extern "C" fn handle_mirror(
+        data: *mut c_void,
+        _: *const c_char,
+        _: *const c_char,
+        metadata: *const c_char,
+    ) -> c_int {
+        unsafe { (*data.cast::<HandleTrace>()).mirrors.push(cstr(metadata)) };
+        CbReturn::Ok as c_int
+    }
+
+    unsafe fn set_handle_callbacks(
+        fixture: &Fixture,
+        trace: &mut HandleTrace,
+    ) -> Rc<RefCell<Handle>> {
+        use crate::handle_ffi::{rust_lr_handle_setopt_hmfcb, rust_lr_handle_setopt_progresscb};
+        unsafe {
+            assert_eq!(
+                rust_lr_handle_setopt_progresscb(
+                    fixture.handle,
+                    ptr::null_mut(),
+                    Some(handle_progress)
+                ),
+                1
+            );
+            assert_eq!(
+                rust_lr_handle_setopt_hmfcb(fixture.handle, ptr::null_mut(), Some(handle_mirror)),
+                1
+            );
+            let state = core_handle_rc_of(fixture.handle).unwrap();
+            state.borrow_mut().user_data = ptr::from_mut(trace).cast();
+            state
+        }
+    }
+
+    fn assert_restored(state: &RefCell<Handle>, trace: &mut HandleTrace) {
+        let h = state.borrow();
+        assert_eq!(h.gnupghomedir.as_deref(), Some("/handle-home"));
+        assert_eq!(h.user_data, ptr::from_mut(trace).cast());
+        assert_eq!(h.user_cb, Some(handle_progress as *mut c_void));
+        assert_eq!(h.hmfcb, Some(handle_mirror as *mut c_void));
+    }
+
+    unsafe extern "C" fn end(data: *mut c_void, status: c_int, message: *const c_char) -> c_int {
+        unsafe {
+            let trace = &mut *data.cast::<EndTrace>();
+            let target = trace.target;
+            let repo = (*target).repo;
+            let repomd = (*target).repomd;
+            let index = if repo.is_null() {
+                String::new()
+            } else {
+                cstr((*repo).repomd)
+            };
+            let primary = cstr(lr_yum_repo_path(repo, c"primary".as_ptr()));
+            let revision = if repomd.is_null() {
+                String::new()
+            } else {
+                cstr((*repomd).revision)
+            };
+            trace.restored_home = core_handle_rc_of((*target).handle).and_then(|state| {
+                state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|h| h.gnupghomedir.clone())
+            });
+            // Like DNF's full-download callback, adopt the temporary metadata
+            // synchronously; the downloader must not use these paths afterward.
+            if let Some(dest) = &trace.destination {
+                if status == 0 && !primary.is_empty() {
+                    trace.moved = std::fs::rename(&primary, dest).is_ok();
+                }
+            }
+            let counts = record_callback(trace);
+            trace.counts.push(counts);
+            trace.calls.push((status, cstr(message), index, revision));
+            if trace.abort_batch {
+                CbReturn::Error as c_int
+            } else {
+                CbReturn::Ok as c_int
+            }
+        }
+    }
+
+    unsafe fn new_target(fixture: &Fixture, trace: &mut EndTrace) -> *mut LrMetadataTarget {
+        unsafe {
+            let target = lr_metadatatarget_new2(
+                fixture.handle,
+                ptr::from_mut(trace).cast(),
+                None,
+                None,
+                Some(end),
+                c"/target-home".as_ptr(),
+                ptr::null_mut(),
+            );
+            trace.target = target;
+            trace.owner = Some(std::thread::current().id());
+            target
+        }
+    }
+
+    unsafe fn attach_callbacks(target: *mut LrMetadataTarget) {
+        unsafe {
+            (*target).progresscb = Some(progress);
+            (*target).mirrorfailurecb = Some(mirror);
+        }
+    }
+
+    unsafe fn run_one(target: *mut LrMetadataTarget, err: *mut *mut GError) -> i32 {
+        let mut list = GSList {
+            data: target.cast(),
+            next: ptr::null_mut(),
+        };
+        unsafe { lr_download_metadata(&mut list, err) }
+    }
+
+    #[test]
+    fn metadata_target_routes_mirrorlist_index_and_records_for_repeated_handle() {
+        let fixture = Fixture::new();
+        let mirrorlist = fixture.source.path().join("sources.txt");
+        let url = format!("file://{}", fixture.source.path().display());
+        std::fs::write(&mirrorlist, &url).unwrap();
+        let mut original = HandleTrace::default();
+        let mut a = EndTrace::default();
+        let mut b = EndTrace::default();
+        unsafe {
+            let state = set_handle_callbacks(&fixture, &mut original);
+            {
+                let mut h = state.borrow_mut();
+                h.urls = None;
+                h.mirrorlisturl = Some(format!("file://{}", mirrorlist.display()));
+            }
+            let first = new_target(&fixture, &mut a);
+            let second = new_target(&fixture, &mut b);
+            attach_callbacks(first);
+            attach_callbacks(second);
+            let mut last = GSList {
+                data: second.cast(),
+                next: ptr::null_mut(),
+            };
+            let mut list = GSList {
+                data: first.cast(),
+                next: &mut last,
+            };
+            assert_eq!(lr_download_metadata(&mut list, ptr::null_mut()), 1);
+            let mirror_len = url.len() as f64;
+            assert!(a
+                .progress
+                .iter()
+                .any(|&(_, now, counts)| now == mirror_len && counts == (0, 0)));
+            assert!(!b
+                .progress
+                .iter()
+                .any(|&(_, now, counts)| now == mirror_len && counts == (0, 0)));
+            for trace in [&a, &b] {
+                assert_eq!(trace.borrow_conflicts, 0);
+                assert!(!trace.wrong_thread);
+                assert!(trace
+                    .progress
+                    .iter()
+                    .any(|&(_, now, counts)| now > mirror_len && counts == (0, 0)));
+                assert!(trace.progress.contains(&(5.0, 5.0, (1, 0))));
+                assert_eq!(trace.counts, [(1, 1)]);
+                assert_eq!(trace.restored_home.as_deref(), Some("/handle-home"));
+            }
+            assert_eq!(original.progress, 0);
+            assert!(original.mirrors.is_empty());
+            assert_restored(&state, &mut original);
+            lr_metadatatarget_free(first);
+            lr_metadatatarget_free(second);
+        }
+    }
+
+    #[test]
+    fn metadata_target_mirror_callbacks_and_counters_distinguish_index_and_record_failure() {
+        let fixture = Fixture::new();
+        let mut original = HandleTrace::default();
+        let mut trace = EndTrace::default();
+        unsafe {
+            let state = set_handle_callbacks(&fixture, &mut original);
+            state.borrow_mut().checks |= LR_CHECK_GPG;
+            let progress_slot = state.borrow().progress_closure.clone().unwrap();
+            let mirror_slot = state.borrow().hmf_closure.clone().unwrap();
+            let target = new_target(&fixture, &mut trace);
+            attach_callbacks(target);
+            assert_eq!(run_one(target, ptr::null_mut()), 1);
+            assert_eq!(trace.calls[0].0, 2);
+            assert!(trace
+                .mirrors
+                .iter()
+                .any(|(url, count)| url.ends_with("/repomd.xml.asc") && *count == (0, 0)));
+            assert_eq!(trace.counts, [(0, 0)]);
+            assert_restored(&state, &mut original);
+
+            state.borrow_mut().checks &= !LR_CHECK_GPG;
+            std::fs::remove_file(fixture.source.path().join("repodata/primary")).unwrap();
+            trace.mirror_return = Some(CbReturn::Abort);
+            assert_eq!(run_one(target, ptr::null_mut()), 1);
+            assert_eq!(trace.calls[1].0, 2);
+            assert!(trace
+                .mirrors
+                .iter()
+                .any(|(url, count)| url.ends_with("/primary") && *count == (1, 0)));
+            assert_eq!(trace.counts, [(0, 0), (1, 1)]);
+            assert_eq!(trace.borrow_conflicts, 0);
+            assert!(!trace.wrong_thread);
+            assert_eq!(original.progress, 0);
+            assert!(original.mirrors.is_empty());
+            assert_restored(&state, &mut original);
+            assert!(Rc::ptr_eq(
+                &progress_slot,
+                state.borrow().progress_closure.as_ref().unwrap()
+            ));
+            assert!(Rc::ptr_eq(
+                &mirror_slot,
+                state.borrow().hmf_closure.as_ref().unwrap()
+            ));
+            assert!(librepo_core::yum::perform(&state, &mut ResultObj::default()).is_err());
+            assert!(original.progress > 0);
+            assert_eq!(original.mirrors, ["primary"]);
+            lr_metadatatarget_free(target);
+        }
+    }
+
+    #[test]
+    fn metadata_target_callback_errors_leave_next_target_unstarted_and_restore_handle() {
+        for (progress_error, expected) in [(true, LrRc::Curl), (false, LrRc::CbInterrupted)] {
+            let fixture = Fixture::new();
+            let mut original = HandleTrace::default();
+            let mut trace = EndTrace {
+                progress_error,
+                mirror_return: Some(CbReturn::Error),
+                ..Default::default()
+            };
+            let mut later = EndTrace::default();
+            unsafe {
+                let state = set_handle_callbacks(&fixture, &mut original);
+                if !progress_error {
+                    std::fs::remove_file(fixture.source.path().join("repodata/primary")).unwrap();
+                } else {
+                    trace.mirror_return = None;
+                }
+                let target = new_target(&fixture, &mut trace);
+                let peer = new_target(&fixture, &mut later);
+                attach_callbacks(target);
+                attach_callbacks(peer);
+                let mut last = GSList {
+                    data: peer.cast(),
+                    next: ptr::null_mut(),
+                };
+                let mut list = GSList {
+                    data: target.cast(),
+                    next: &mut last,
+                };
+                let mut err = ptr::null_mut();
+                assert_eq!(lr_download_metadata(&mut list, &mut err), 0);
+                assert!(!err.is_null());
+                assert_eq!((*err).code, expected.code());
+                assert_eq!((*err).domain, downloader_domain());
+                assert!(!(*target).err.is_null());
+                assert!((*peer).err.is_null());
+                assert!(trace.calls.is_empty());
+                assert!(later.calls.is_empty() && later.progress.is_empty());
+                assert_eq!(trace.borrow_conflicts, 0);
+                assert_restored(&state, &mut original);
+                glib_ffi::g_error_free(err);
+                lr_metadatatarget_free(target);
+                lr_metadatatarget_free(peer);
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_target_cancellation_restores_callbacks_and_excludes_cancelled_records() {
+        // The global interrupt flag cannot be set in the main test process.
+        const CHILD: &str = "LIBREPO_METADATA_CANCEL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "downloader_ffi::metadata_contract_tests::metadata_target_cancellation_restores_callbacks_and_excludes_cancelled_records"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let fixture = Fixture::new();
+        let mut original = HandleTrace::default();
+        let mut trace = EndTrace {
+            cancel_records: true,
+            ..Default::default()
+        };
+        unsafe {
+            let state = set_handle_callbacks(&fixture, &mut original);
+            let target = new_target(&fixture, &mut trace);
+            attach_callbacks(target);
+            let mut err = ptr::null_mut();
+            assert_eq!(run_one(target, &mut err), 0);
+            assert_eq!((*err).code, LrRc::Interrupted.code());
+            assert_eq!((*target).repomd_records_to_download, 1);
+            assert_eq!((*target).repomd_records_downloaded, 0);
+            assert!(trace.calls.is_empty());
+            assert_restored(&state, &mut original);
+            glib_ffi::g_error_free(err);
+            lr_metadatatarget_free(target);
+        }
+    }
+
+    #[test]
+    fn metadata_target_update_keeps_transferred_objects_and_existing_path_in_place() {
+        let fixture = Fixture::new();
+        let src = fixture.source.path().join("repodata");
+        let dest = fixture.dest.path().join("repodata");
+        std::fs::write(src.join("filelists"), "contents").unwrap();
+        std::fs::write(src.join("repomd.xml"), "<repomd><revision>old</revision><data type='primary'><location href='repodata/primary'/></data><data type='filelists'><location href='repodata/filelists'/></data></repomd>").unwrap();
+        let mut initial = EndTrace::default();
+        let mut trace = EndTrace::default();
+        unsafe {
+            let state = core_handle_rc_of(fixture.handle).unwrap();
+            state.borrow_mut().yumdlist = Some(vec!["primary".into()]);
+            let first = new_target(&fixture, &mut initial);
+            assert_eq!(run_one(first, ptr::null_mut()), 1);
+            let (repo, md) = ((*first).repo, (*first).repomd);
+            let (paths, records) = ((*repo).paths, (*md).records);
+            let primary = lr_yum_repo_path(repo, c"primary".as_ptr());
+            (*first).repo = ptr::null_mut();
+            (*first).repomd = ptr::null_mut();
+            lr_metadatatarget_free(first);
+
+            std::fs::remove_file(src.join("repomd.xml")).unwrap();
+            std::fs::remove_file(src.join("primary")).unwrap();
+            std::fs::write(dest.join("repomd.xml"), "not the old index").unwrap();
+            {
+                let mut h = state.borrow_mut();
+                h.update = true;
+                h.yumdlist = None;
+            }
+            let target = new_target(&fixture, &mut trace);
+            (*target).repo = repo;
+            (*target).repomd = md;
+            attach_callbacks(target);
+            assert_eq!(run_one(target, ptr::null_mut()), 1);
+            assert_eq!(trace.calls[0].0, 0);
+            assert_eq!(trace.calls[0].3, "old");
+            assert_eq!(trace.counts, [(1, 1)]);
+            assert!(trace.progress.iter().all(|&(_, _, count)| count == (1, 0)));
+            assert_eq!(((*target).repo, (*target).repomd), (repo, md));
+            assert_eq!(((*repo).paths, (*md).records), (paths, records));
+            assert_eq!(lr_yum_repo_path(repo, c"primary".as_ptr()), primary);
+            assert_eq!(
+                std::fs::read_to_string(dest.join("filelists")).unwrap(),
+                "contents"
+            );
+            let num_progress = trace.progress.len();
+            assert_eq!(run_one(target, ptr::null_mut()), 1);
+            assert_eq!(trace.counts, [(1, 1), (0, 0)]);
+            assert_eq!(trace.progress.len(), num_progress);
+            assert!((*target).err.is_null());
+            lr_metadatatarget_free(target);
+        }
+    }
+
+    #[test]
+    fn metadata_target_publishes_before_terminal_callback_and_replaces_in_place() {
+        let fixture = Fixture::new();
+        let mut trace = EndTrace {
+            destination: Some(fixture.dest.path().join("adopted-primary")),
+            ..Default::default()
+        };
+        unsafe {
+            let target = new_target(&fixture, &mut trace);
+            let mut list = GSList {
+                data: target.cast(),
+                next: ptr::null_mut(),
+            };
+            assert!((*target).repo.is_null() && (*target).repomd.is_null());
+            assert_eq!(lr_download_metadata(&mut list, ptr::null_mut()), 1);
+            let repo = (*target).repo;
+            let repomd = (*target).repomd;
+            assert_eq!(trace.calls.len(), 1);
+            assert_eq!(trace.calls[0].0, 0);
+            assert_eq!(
+                trace.calls[0].2,
+                fixture
+                    .dest
+                    .path()
+                    .join("repodata/repomd.xml")
+                    .to_str()
+                    .unwrap()
+            );
+            assert_eq!(trace.calls[0].3, "one");
+            assert!(trace.moved);
+            assert_eq!(
+                std::fs::read_to_string(trace.destination.as_ref().unwrap()).unwrap(),
+                "hello"
+            );
+            assert_eq!(trace.restored_home.as_deref(), Some("/handle-home"));
+
+            fixture.write_index("two");
+            core_handle_rc_of(fixture.handle)
+                .unwrap()
+                .borrow_mut()
+                .yumdlist = Some(vec![]);
+            assert_eq!(lr_download_metadata(&mut list, ptr::null_mut()), 1);
+            assert_eq!((*target).repo, repo);
+            assert_eq!((*target).repomd, repomd);
+            assert!((*repo).paths.is_null());
+            assert_eq!(trace.counts, [(1, 1), (0, 0)]);
+            assert_eq!(trace.calls.len(), 2);
+            assert_eq!(trace.calls[1].0, 0);
+            assert_eq!(trace.calls[1].3, "two");
+            assert!(!(*repomd).records.is_null());
+            lr_metadatatarget_free(target);
+        }
+    }
+
+    #[test]
+    fn metadata_target_populates_transferred_views_and_reports_failed_peer() {
+        let success = Fixture::new();
+        let unsigned = Fixture::new();
+        let mut trace = EndTrace::default();
+        unsafe {
+            let repo = lr_yum_repo_init();
+            let repomd = lr_yum_repomd_init();
+            let supplied = lr_metadatatarget_new(
+                success.handle,
+                repo,
+                repomd,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            core_handle_rc_of(unsigned.handle)
+                .unwrap()
+                .borrow_mut()
+                .checks |= LR_CHECK_GPG;
+            let failed = new_target(&unsigned, &mut trace);
+            let mut second = GSList {
+                data: supplied.cast(),
+                next: ptr::null_mut(),
+            };
+            let mut first = GSList {
+                data: failed.cast(),
+                next: &mut second,
+            };
+            let mut err = ptr::null_mut();
+            assert_eq!(lr_download_metadata(&mut first, &mut err), 1);
+            assert!(err.is_null());
+            assert!(!(*failed).err.is_null());
+            assert_eq!(trace.calls.len(), 1);
+            assert_eq!(trace.calls[0].0, 2);
+            assert!(trace.calls[0].1.contains("signature is not available"));
+            assert!(trace.calls[0].2.is_empty());
+            assert!(!unsigned.dest.path().join("repodata/primary").exists());
+            assert_eq!((*supplied).repo, repo);
+            assert_eq!((*supplied).repomd, repomd);
+            assert_eq!((*supplied).repomd_records_to_download, 1);
+            assert_eq!((*supplied).repomd_records_downloaded, 0);
+            let path = cstr(lr_yum_repo_path(repo, c"primary".as_ptr()));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "hello");
+            assert_eq!(cstr((*repomd).revision), "one");
+            lr_metadatatarget_free(failed);
+            // No second free of repo/repomd; ownership transferred in new().
+            lr_metadatatarget_free(supplied);
+        }
+    }
+
+    #[test]
+    fn metadata_target_end_error_sets_downloader_gerror() {
+        let fixture = Fixture::new();
+        let mut trace = EndTrace {
+            abort_batch: true,
+            ..Default::default()
+        };
+        unsafe {
+            let target = new_target(&fixture, &mut trace);
+            let mut list = GSList {
+                data: target.cast(),
+                next: ptr::null_mut(),
+            };
+            let mut err = ptr::null_mut();
+            assert_eq!(lr_download_metadata(&mut list, &mut err), 0);
+            assert!(!err.is_null());
+            assert_eq!((*err).domain, downloader_domain());
+            assert_eq!((*err).code, LrRc::CbInterrupted.code());
+            assert_eq!(trace.calls.len(), 1);
+            glib_ffi::g_error_free(err);
+            lr_metadatatarget_free(target);
+        }
+    }
 }
 
 /// Like `g_uri_unescape_string(url, "")`, for the package basename.

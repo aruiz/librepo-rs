@@ -7,19 +7,21 @@
 
 //! Yum repository download/localize flow.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, RawFd};
 use std::rc::Rc;
 
 use crate::checksum::{checksum_fd_compare, ChecksumType};
-use crate::rcodes::{LrError, LrResult, LrRc};
 use crate::downloader::{self, Target as DlTarget, TargetSpec};
 use crate::fastestmirror;
-use crate::handle::{Handle, LR_CHECK_CHECKSUM, LR_CHECK_GPG};
-use crate::lrmirrorlist::{append_lrmirrorlist, append_metalink, append_mirrorlist, append_url, InternalMirror};
+use crate::handle::{CbReturn, Handle, LR_CHECK_CHECKSUM, LR_CHECK_GPG};
+use crate::lrmirrorlist::{
+    append_lrmirrorlist, append_metalink, append_mirrorlist, append_url, InternalMirror,
+};
 use crate::metalink::{self, Metalink, MetalinkUrl};
 use crate::mirrorlist;
+use crate::rcodes::{LrError, LrRc, LrResult};
 use crate::repomd::{RepoMd, RepoMdRecord};
 
 use crate::url_substitution::LrVar;
@@ -123,6 +125,14 @@ pub fn prepare_repodata_dir(handle: &Handle) -> LrResult<String> {
 /// Single-target download of a full URL into an fd, rewound to 0
 /// afterwards.
 pub fn download_url(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> LrResult<()> {
+    download_url_attempt(handle_rc, url, fd).0
+}
+
+fn download_url_attempt(
+    handle_rc: &Rc<RefCell<Handle>>,
+    url: &str,
+    fd: RawFd,
+) -> (LrResult<()>, CbReturn) {
     {
         let mut h = handle_rc.borrow_mut();
         h.onetimeflag_apply = true;
@@ -131,6 +141,15 @@ pub fn download_url(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> Lr
         let h = handle_rc.borrow();
         handle_callbacks_for(&h, "")
     };
+    let mirror_return = Cell::new(CbReturn::Ok);
+    let mirrorfailurecb = mirrorfailurecb.map(|mut callback| {
+        let mirror_return = &mirror_return;
+        Box::new(move |message: &str, url: &str| {
+            let rc = callback(message, url);
+            mirror_return.set(rc);
+            rc
+        }) as downloader::MirrorFailureFn<'_>
+    });
     let spec = TargetSpec {
         path: url.to_string(),
         fd,
@@ -139,10 +158,20 @@ pub fn download_url(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd) -> Lr
         ..Default::default()
     };
     let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
-    downloader::download(&mut targets, true, false)?;
-    // Rewind the caller's fd without taking ownership.
-    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
-    Ok(())
+    let run = downloader::download(&mut targets, true, false);
+    if run.is_ok() {
+        // Rewind the caller's fd without taking ownership.
+        unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    }
+    let rc = targets[0].cb_return_code;
+    (
+        run,
+        if rc == CbReturn::Ok {
+            mirror_return.get()
+        } else {
+            rc
+        },
+    )
 }
 
 /// The same, up to 3 attempts with ftruncate between.
@@ -153,9 +182,12 @@ pub fn download_url_retry(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd)
             libc::ftruncate(fd, 0);
             libc::lseek(fd, 0, libc::SEEK_SET);
         }
-        match download_url(handle_rc, url, fd) {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+        match download_url_attempt(handle_rc, url, fd) {
+            (Ok(()), _) => return Ok(()),
+            (Err(e), _) if interrupts_batch(e.code) => return Err(e),
+            (Err(e), CbReturn::Error) => return Err(LrError::new(LrRc::CbInterrupted, e.msg)),
+            (Err(e), CbReturn::Abort) => return Err(e),
+            (Err(e), CbReturn::Ok) => last_err = Some(e),
         }
     }
     Err(last_err.unwrap_or_else(|| LrError::new(LrRc::UnknownError, "download failed")))
@@ -163,7 +195,12 @@ pub fn download_url_retry(handle_rc: &Rc<RefCell<Handle>>, url: &str, fd: RawFd)
 
 /// Copy the prepared fd into `<destdir>/<filename>` and return the
 /// destination.  `label` is used in error messages only.
-fn store_fd_content(handle: &Handle, fd: RawFd, filename: &str, label: &str) -> LrResult<Option<String>> {
+fn store_fd_content(
+    handle: &Handle,
+    fd: RawFd,
+    filename: &str,
+    label: &str,
+) -> LrResult<Option<String>> {
     if fd < 0 {
         return Ok(None);
     }
@@ -204,8 +241,7 @@ pub fn copy_metalink_content(handle: &Handle, repo: &mut YumRepo) -> LrResult<()
 /// Metalink hashes + all alternates' hashes, strongest first.
 pub fn get_best_checksum(metalink: &Metalink) -> Vec<(ChecksumType, String)> {
     let mut all: Vec<(ChecksumType, String)> = Vec::new();
-    let push_hashes = |hashes: &[metalink::MetalinkHash],
-                       all: &mut Vec<(ChecksumType, String)>| {
+    let push_hashes = |hashes: &[metalink::MetalinkHash], all: &mut Vec<(ChecksumType, String)>| {
         for h in crate::util::known_checksums(hashes) {
             all.push((h.0, h.1.to_string()));
         }
@@ -299,6 +335,7 @@ pub fn prepare_internal_mirrorlist(
             any_source_present = true;
             match prepare_mirrorlist_source(handle_rc, local_path.as_deref(), &urlvars) {
                 Ok(()) => all_failed = false,
+                Err(e) if interrupts_batch(e.code) => return Err(e),
                 Err(e) => last_error = Some(e),
             }
         }
@@ -311,6 +348,7 @@ pub fn prepare_internal_mirrorlist(
             any_source_present = true;
             match prepare_metalink_source(handle_rc, local_path.as_deref(), &urlvars) {
                 Ok(()) => all_failed = false,
+                Err(e) if interrupts_batch(e.code) => return Err(e),
                 Err(e) => last_error = Some(e),
             }
         }
@@ -485,10 +523,9 @@ fn handle_callbacks_for(
     handle: &Handle,
     metadata: &str,
 ) -> (
-    Option<Box<dyn FnMut(f64, f64) -> crate::handle::CbReturn>>,
-    Option<Box<dyn FnMut(&str, &str) -> crate::handle::CbReturn>>,
+    Option<downloader::ProgressFn<'static>>,
+    Option<downloader::MirrorFailureFn<'static>>,
 ) {
-    use crate::handle::CbReturn;
     let user_data = handle.user_data;
     let progresscb = handle.progress_closure.clone().map(|cb| {
         Box::new(move |total: f64, now: f64| -> CbReturn {
@@ -498,7 +535,12 @@ fn handle_callbacks_for(
     let mirrorfailurecb = handle.hmf_closure.clone().map(|cb| {
         let metadata = metadata.to_string();
         Box::new(move |msg: &str, url: &str| -> CbReturn {
-            (cb.borrow_mut())(user_data, msg.to_string(), url.to_string(), metadata.clone())
+            (cb.borrow_mut())(
+                user_data,
+                msg.to_string(),
+                url.to_string(),
+                metadata.clone(),
+            )
         }) as Box<dyn FnMut(&str, &str) -> CbReturn>
     });
     (progresscb, mirrorfailurecb)
@@ -541,14 +583,50 @@ fn repomd_record_enabled(handle: &Handle, repomd: &RepoMd, record: &RepoMdRecord
 // perform
 // ---------------------------------------------------------------------------
 
+fn interrupts_batch(code: LrRc) -> bool {
+    matches!(code, LrRc::Interrupted | LrRc::CbInterrupted | LrRc::CurlM)
+}
+
+/// Record counters for a single metadata call. Index and mirror discovery are
+/// separate transfers, and retry attempts are not completions.
+pub enum RecordCount {
+    Planned(usize),
+    Completed(usize),
+}
+
 /// Implements `lr_handle_perform`.
 pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResult<()> {
+    perform_impl(handle_rc, result, None)
+}
+
+/// Sequential metadata-target path, with per-repository record progress and counts.
+pub fn perform_metadata(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+    counts: Rc<dyn Fn(RecordCount)>,
+) -> LrResult<()> {
+    perform_impl(handle_rc, result, Some(counts))
+}
+
+fn perform_impl(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+    counts: Option<Rc<dyn Fn(RecordCount)>>,
+) -> LrResult<()> {
     match prepare_perform(handle_rc, result)? {
         PerformStage::Done => Ok(()),
-        PerformStage::Local => use_local(handle_rc, result),
+        PerformStage::Local => {
+            use_local(handle_rc, result)?;
+            if let Some(counts) = counts {
+                let located = result.repo.as_ref().unwrap().paths.len();
+                counts(RecordCount::Planned(located));
+                counts(RecordCount::Completed(located));
+            }
+            Ok(())
+        }
         PerformStage::Remote => {
-            let records = prepare_remote_records(handle_rc, result)?;
-            download_repo_metadata(records, result)
+            let records = prepare_remote_records(handle_rc, result, counts.is_some())?;
+            download_repo_metadata(records, result, counts)
         }
     }
 }
@@ -642,9 +720,7 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
             .as_ref()
             .and_then(|u| u.first())
             .cloned()
-            .ok_or_else(|| {
-                LrError::new(LrRc::NoUrl, "Localrepo specified, but no LRO_URLS set")
-            })?;
+            .ok_or_else(|| LrError::new(LrRc::NoUrl, "Localrepo specified, but no LRO_URLS set"))?;
         local_path_of_url(&baseurl)?
     };
 
@@ -720,7 +796,10 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
                 None => continue,
             };
             let path = pathconcat(&[&base, href]);
-            if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
+            if !std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
                 if ignoremissing {
                     continue;
                 }
@@ -781,6 +860,7 @@ fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
 fn prepare_remote_records(
     handle_rc: &Rc<RefCell<Handle>>,
     result: &mut ResultObj,
+    metadata_target: bool,
 ) -> LrResult<RecordPlan> {
     {
         let h = handle_rc.borrow();
@@ -803,7 +883,17 @@ fn prepare_remote_records(
         repo.destdir = h.destdir.clone();
     }
 
-    let destdir = handle_rc.borrow().destdir.clone().unwrap_or_else(|| ".".to_string());
+    // Updates extend the metadata selected from the existing result, not a
+    // possibly different index now on disk or at the origin.
+    if update && metadata_target {
+        return plan_records(handle_rc, result, true);
+    }
+
+    let destdir = handle_rc
+        .borrow()
+        .destdir
+        .clone()
+        .unwrap_or_else(|| ".".to_string());
     let repomd_path = pathconcat(&[&destdir, "repodata/repomd.xml"]);
 
     if !update {
@@ -877,9 +967,16 @@ fn prepare_remote_records(
                 })?;
 
             let url = pathconcat(&[&used_mirror, "repodata/repomd.xml.asc"]);
+            let (progresscb, mirrorfailurecb) = if metadata_target {
+                handle_callbacks_for(&handle_rc.borrow(), "repomd.xml.asc")
+            } else {
+                (None, None)
+            };
             let spec = TargetSpec {
-                path: url.clone(),
+                path: url,
                 fd: sig_file.as_raw_fd(),
+                progresscb,
+                mirrorfailurecb,
                 ..Default::default()
             };
             let mut targets = vec![DlTarget::new(spec, None)];
@@ -890,18 +987,18 @@ fn prepare_remote_records(
                     let gnupghomedir = handle_rc.borrow().gnupghomedir.clone();
                     crate::gpg::check_signature(&sig_path, &repomd_path, gnupghomedir.as_deref())
                         .map_err(|e| {
-                            LrError::new(
-                                e.code,
-                                format!(
-                                    "repomd.xml GPG signature verification error: {}",
-                                    e.msg
-                                ),
-                            )
-                        })?;
+                        LrError::new(
+                            e.code,
+                            format!("repomd.xml GPG signature verification error: {}", e.msg),
+                        )
+                    })?;
                     result.repo.as_mut().unwrap().signature = Some(sig_path);
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&sig_path);
+                    if interrupts_batch(e.code) || targets[0].cb_return_code == CbReturn::Error {
+                        return Err(e);
+                    }
                     return Err(LrError::new(
                         LrRc::BadGpg,
                         format!(
@@ -934,7 +1031,7 @@ fn prepare_remote_records(
             .or_else(|| h.urls.as_ref().and_then(|u| u.first().cloned()));
     }
 
-    plan_records(handle_rc, result)
+    plan_records(handle_rc, result, false)
 }
 
 #[derive(Default)]
@@ -944,7 +1041,11 @@ struct RecordPlan {
 }
 
 /// Plan the targets of a repository's records.
-fn plan_records(handle_rc: &Rc<RefCell<Handle>>, result: &ResultObj) -> LrResult<RecordPlan> {
+fn plan_records(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &ResultObj,
+    verify_reused_records: bool,
+) -> LrResult<RecordPlan> {
     let Some(repomd) = result.repomd.as_ref() else {
         return Ok(RecordPlan::default());
     };
@@ -974,15 +1075,23 @@ fn plan_records(handle_rc: &Rc<RefCell<Handle>>, result: &ResultObj) -> LrResult
             };
             let dest = pathconcat(&[&destdir, &href]);
 
-            // Update mode: skip records we already located
+            // Reuse a located record only if it is still a usable file under
+            // the current checksum policy. Otherwise plan a replacement.
             if update
                 && result
                     .repo
                     .as_ref()
                     .unwrap()
                     .path(&record.type_)
-                    .map(|p| std::fs::metadata(p).is_ok())
-                    .unwrap_or(false)
+                    .is_some_and(|p| {
+                        if verify_reused_records {
+                            std::path::Path::new(p).is_file()
+                                && (!checksum_enabled
+                                    || check_md_record_checksum(record, p).is_ok())
+                        } else {
+                            std::fs::metadata(p).is_ok()
+                        }
+                    })
             {
                 continue;
             }
@@ -1028,16 +1137,82 @@ fn plan_records(handle_rc: &Rc<RefCell<Handle>>, result: &ResultObj) -> LrResult
 }
 
 /// Download the planned records and collect their errors.
-fn download_repo_metadata(mut plan: RecordPlan, result: &mut ResultObj) -> LrResult<()> {
-    if plan.targets.is_empty() {
+fn download_repo_metadata(
+    plan: RecordPlan,
+    result: &mut ResultObj,
+    counts: Option<Rc<dyn Fn(RecordCount)>>,
+) -> LrResult<()> {
+    let RecordPlan { mut targets, paths } = plan;
+    if let Some(counts) = &counts {
+        counts(RecordCount::Planned(targets.len()));
+        let progress = Rc::new(Cell::new((0.0, 0.0)));
+        let completed = Rc::new(Cell::new(0));
+        for target in &mut targets {
+            aggregate_record_progress(&mut target.spec, Rc::clone(&progress));
+            let (counts, completed) = (Rc::clone(counts), Rc::clone(&completed));
+            target.spec.endcb = Some(Box::new(move |_, _| {
+                completed.set(completed.get() + 1);
+                counts(RecordCount::Completed(completed.get()));
+                CbReturn::Ok
+            }));
+            target.rcode = LrRc::Unfinished;
+        }
+    }
+    if targets.is_empty() {
         return Ok(());
     }
-    download_records(&mut plan.targets)?;
+    if let Err(e) = download_records(&mut targets) {
+        // The transfer engine also calls its internal end callback on teardown.
+        // Those cancelled transfers are not record completions.
+        if let Some(counts) = counts {
+            counts(RecordCount::Completed(
+                targets
+                    .iter()
+                    .filter(|t| t.rcode != LrRc::Unfinished)
+                    .count(),
+            ));
+        }
+        return Err(e);
+    }
     let mut errors = Vec::new();
-    for (target, path) in plan.targets.iter().zip(&plan.paths) {
+    for (target, path) in targets.iter().zip(&paths) {
         apply_record(target, path, result, &mut errors);
     }
     record_errors(errors)
+}
+
+fn aggregate_record_progress(spec: &mut TargetSpec<'_>, sum: Rc<Cell<(f64, f64)>>) {
+    if let Some(mut progress) = spec.progresscb.take() {
+        let record = Rc::new(Cell::new((0.0, 0.0)));
+        let progress_record = Rc::clone(&record);
+        let progress_sum = Rc::clone(&sum);
+        spec.progresscb = Some(Box::new(move |total, now| {
+            let (total, now) = replace_record_progress(&progress_sum, &progress_record, total, now);
+            progress(total, now)
+        }));
+        let mut mirror_failure = spec.mirrorfailurecb.take();
+        spec.mirrorfailurecb = Some(Box::new(move |message, url| {
+            replace_record_progress(&sum, &record, 0.0, 0.0);
+            mirror_failure
+                .as_mut()
+                .map_or(CbReturn::Ok, |cb| cb(message, url))
+        }));
+    }
+}
+
+fn replace_record_progress(
+    sum: &Cell<(f64, f64)>,
+    record: &Cell<(f64, f64)>,
+    total: f64,
+    now: f64,
+) -> (f64, f64) {
+    // Unknown totals still contribute at least the bytes already received.
+    let total = total.max(now);
+    let (old_total, old_now) = record.replace((total, now));
+    let (sum_total, sum_now) = sum.get();
+    let current = (sum_total - old_total + total, sum_now - old_now + now);
+    sum.set(current);
+    current
 }
 
 fn download_records(targets: &mut Vec<DlTarget<'_>>) -> LrResult<()> {
@@ -1080,6 +1255,51 @@ fn record_errors(errors: Vec<String>) -> LrResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_progress_replaces_interleaved_samples_and_resets_failed_attempt() {
+        let sum = Rc::new(Cell::new((0.0, 0.0)));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let make_spec = || {
+            let events = Rc::clone(&events);
+            let mut spec = TargetSpec {
+                progresscb: Some(Box::new(move |total, now| {
+                    events.borrow_mut().push((total, now));
+                    CbReturn::Ok
+                })),
+                mirrorfailurecb: Some(Box::new(|_, _| CbReturn::Abort)),
+                ..Default::default()
+            };
+            aggregate_record_progress(&mut spec, Rc::clone(&sum));
+            spec
+        };
+        let (mut a, mut b) = (make_spec(), make_spec());
+        let a_progress = a.progresscb.as_mut().unwrap();
+        let b_progress = b.progresscb.as_mut().unwrap();
+        a_progress(10.0, 4.0);
+        b_progress(0.0, 3.0); // unknown content length
+        a_progress(10.0, 4.0); // repeated cumulative sample
+        b_progress(0.0, 6.0);
+        assert_eq!(
+            a.mirrorfailurecb.as_mut().unwrap()("error", "url"),
+            CbReturn::Abort
+        );
+        b_progress(0.0, 8.0); // retain only the other record's contribution
+        a_progress(6.0, 2.0); // next attempt's curl sample, not the sum of both attempts
+        a_progress(6.0, 6.0);
+        assert_eq!(
+            *events.borrow(),
+            [
+                (10.0, 4.0),
+                (13.0, 7.0),
+                (13.0, 7.0),
+                (16.0, 10.0),
+                (8.0, 8.0),
+                (14.0, 10.0),
+                (14.0, 14.0)
+            ],
+        );
+    }
 
     // Keep this driver out of the ABI until metadata-target ownership, callbacks,
     // counters and error reporting are per repository. No staged mirror/index I/O.
@@ -1203,7 +1423,9 @@ mod tests {
             for (handle, repo) in handles.iter().zip(&mut repositories) {
                 let prepared =
                     prepare_perform(handle, &mut repo.result).and_then(|stage| match stage {
-                        PerformStage::Remote => prepare_remote_records(handle, &mut repo.result),
+                        PerformStage::Remote => {
+                            prepare_remote_records(handle, &mut repo.result, false)
+                        }
                         // A callback may change the handle's settings during preparation.
                         PerformStage::Done => Ok(RecordPlan::default()),
                         PerformStage::Local => {
@@ -1223,8 +1445,11 @@ mod tests {
             if !independent_records(&repositories, &roots) {
                 // No replay of mirror/index downloads or their callbacks.
                 for repo in &mut repositories {
-                    let run =
-                        download_repo_metadata(std::mem::take(&mut repo.plan), &mut repo.result);
+                    let run = download_repo_metadata(
+                        std::mem::take(&mut repo.plan),
+                        &mut repo.result,
+                        None,
+                    );
                     repo_failure(repo, run)?;
                 }
                 return Ok((Schedule::PreparedSequential, repositories));
@@ -1420,6 +1645,57 @@ mod tests {
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
+            );
+        }
+
+        #[test]
+        fn metadata_update_requests_only_missing_or_invalid_records_from_saved_index() {
+            let server = Server::start();
+            let dest = tempfile::tempdir().unwrap();
+            let handle = server.handle(dest.path(), "", &["a"], 1, 1);
+            let mut result = ResultObj::default();
+            perform(&handle, &mut result).unwrap();
+            // Neither the origin nor a stray replacement index on disk should
+            // change what the already parsed result allows us to download.
+            std::fs::write(dest.path().join("repodata/repomd.xml"), "not the old index").unwrap();
+            {
+                let mut h = handle.borrow_mut();
+                h.update = true;
+                h.yumdlist = Some(vec!["a".into(), "b".into()]);
+            }
+            let run = |result: &mut ResultObj| {
+                let counts = Rc::new(Cell::new((0, 0)));
+                let seen = Rc::clone(&counts);
+                perform_metadata(
+                    &handle,
+                    result,
+                    Rc::new(move |event| {
+                        let (planned, completed) = seen.get();
+                        seen.set(match event {
+                            RecordCount::Planned(n) => (n, completed),
+                            RecordCount::Completed(n) => (planned, n),
+                        });
+                    }),
+                )
+                .unwrap();
+                counts.get()
+            };
+            assert_eq!(run(&mut result), (1, 1));
+            assert_eq!(run(&mut result), (0, 0));
+            std::fs::write(dest.path().join("repodata/a"), "wrong").unwrap();
+            assert_eq!(run(&mut result), (1, 1));
+            assert_eq!(
+                std::fs::read_to_string(dest.path().join("repodata/a")).unwrap(),
+                BODY
+            );
+            assert_eq!(
+                server.trace.lock().unwrap().requests,
+                [
+                    "/repodata/repomd.xml",
+                    "/repodata/a",
+                    "/repodata/b",
+                    "/repodata/a",
+                ]
             );
         }
 
@@ -1835,9 +2111,10 @@ mod tests {
         let hrc = Rc::new(RefCell::new(Handle::new().unwrap()));
         {
             let mut h = hrc.borrow_mut();
-            h.setopt(crate::handle::lro::URLS, crate::handle::OptValue::Strv(Some(vec![
-                format!("file://{}", repo_path),
-            ])))
+            h.setopt(
+                crate::handle::lro::URLS,
+                crate::handle::OptValue::Strv(Some(vec![format!("file://{}", repo_path)])),
+            )
             .unwrap();
             h.setopt(
                 crate::handle::lro::REPOTYPE,
@@ -1845,7 +2122,7 @@ mod tests {
             )
             .unwrap();
             h.setopt(crate::handle::lro::LOCAL, crate::handle::OptValue::Long(1))
-            .unwrap();
+                .unwrap();
         }
 
         let mut result = ResultObj::default();
