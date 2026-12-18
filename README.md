@@ -26,4 +26,5 @@ cargo test
 MPL 2.0, see `COPYING`.
 
 Parts of this were ported from librepo, by Tomas Mlcoch, Jonathan Dieter
-and others.
+and others. `librepo-zchunk` follows libzck, by Jonathan Dieter; its
+license is in `crates/librepo-zchunk/LICENSE.libzck`.

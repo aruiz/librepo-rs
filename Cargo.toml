@@ -7,10 +7,10 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/librepo-core", "crates/librepo-ffi"]
+members = ["crates/librepo-core", "crates/librepo-ffi", "crates/librepo-zchunk"]
 
 [workspace.package]
-version = "1.22.1"
+version = "0.1.0"
 edition = "2021"
 license = "MPL-2.0"
 

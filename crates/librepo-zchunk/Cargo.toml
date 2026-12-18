@@ -1,0 +1,26 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[package]
+name = "librepo-zchunk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The zchunk subset librepo-rs needs: header verification, chunk validation, range planning, multipart range sinks and local chunk reuse"
+
+[features]
+# Expose `writer`, a minimal zchunk file builder for fixtures in the tests
+# of dependent crates.
+test-util = []
+
+[dependencies]
+libc = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

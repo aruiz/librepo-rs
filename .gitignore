@@ -6,6 +6,7 @@ Cargo.lock
 
 # mkdtemp("librepo-XXXXXX") dirs leaked by test runs
 librepo-??????/
+!/crates/librepo-zchunk/
 
 # meson build directories
 /build/
