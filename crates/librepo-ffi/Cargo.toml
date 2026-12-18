@@ -31,4 +31,5 @@ librepo-core = { path = "../librepo-core" }
 libc = { workspace = true }
 
 [dev-dependencies]
+librepo-zchunk = { path = "../librepo-zchunk", features = ["test-util"] }
 tempfile = "3"

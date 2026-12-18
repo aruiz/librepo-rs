@@ -834,7 +834,8 @@ typedef enum {
    */
   LRO_YUMSLIST = 54,
   /**
-   * `const char *`: Directory of the cache.
+   * `const char *`: Directory to look for reusable zchunk files in; also
+   * turns zchunk on.
    */
   LRO_CACHEDIR = 55,
   /**
@@ -1307,6 +1308,22 @@ typedef struct {
    * Value of the Range header.
    */
   char *range;
+  /**
+   * Not used.
+   */
+  void *zck_dl;
+  /**
+   * Size of the zchunk header.
+   */
+  int64_t zck_header_size;
+  /**
+   * For zchunk, bytes to download.
+   */
+  double total_to_download;
+  /**
+   * For zchunk, bytes downloaded.
+   */
+  double downloaded;
 } LrDownloadTarget;
 
 /**
@@ -1707,7 +1724,8 @@ LrYumRepo *lr_yum_repo_init(void);
 void lr_yum_repo_free(LrYumRepo *repo);
 
 /**
- * Path of the file of a metadata type, or NULL.
+ * Path of the file of a metadata type, or NULL. A type downloaded as
+ * zchunk is found under its plain name.
  */
 const char *lr_yum_repo_path(LrYumRepo *repo, const char *type_);
 
@@ -2375,6 +2393,9 @@ G_END_DECLS
 #define LR_RESULT_ERROR lr_result_error_quark()
 #define LR_XML_PARSER_ERROR lr_xml_parser_error_quark()
 #define LR_YUM_ERROR lr_yum_error_quark()
+
+/** Tells that `LRO_CACHEDIR` exists. */
+#define LRO_SUPPORTS_CACHEDIR
 
 /* Defaults and limits of the options. */
 #define LRO_FASTESTMIRRORMAXAGE_DEFAULT 2592000L

@@ -13,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, RawFd};
 use std::rc::Rc;
 
-use crate::checksum::{checksum_fd_compare, ChecksumType};
+use crate::checksum::{checksum_fd_compare, compare_file_digest, ChecksumType};
 use crate::downloader::{self, Target as DlTarget, TargetSpec};
 use crate::fastestmirror;
 use crate::handle::{CbReturn, Handle, LR_CHECK_CHECKSUM, LR_CHECK_GPG};
@@ -582,6 +582,54 @@ fn repomd_record_enabled(handle: &Handle, repomd: &RepoMd, record: &RepoMdRecord
     }
 }
 
+/// The header a zchunk record announces.
+fn record_zck_header(record: &RepoMdRecord) -> Option<librepo_zchunk::Expected> {
+    let hash = match ChecksumType::from_name(record.header_checksum_type.as_deref()?) {
+        ChecksumType::Sha1 => librepo_zchunk::HashType::Sha1,
+        ChecksumType::Sha256 => librepo_zchunk::HashType::Sha256,
+        _ => return None,
+    };
+    let digest = record.header_checksum.as_deref()?;
+    librepo_zchunk::Expected::new(hash, digest, record.size_header.max(0) as u64).ok()
+}
+
+/// With a cache directory, ask for `X_zck` instead of every listed `X` the
+/// repository offers in zchunk form, and mark the repository as using
+/// zchunk.  Without one, zchunk stays off.
+fn select_zchunk(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) {
+    let mut h = handle_rc.borrow_mut();
+    let use_zchunk = h.cachedir.is_some();
+    if let Some(repo) = result.repo.as_mut() {
+        repo.use_zchunk = use_zchunk;
+    }
+    if !use_zchunk {
+        return;
+    }
+    let (Some(repomd), Some(dlist)) = (result.repomd.as_ref(), h.yumdlist.as_mut()) else {
+        return;
+    };
+    let listed = dlist.clone();
+    for wanted in dlist.iter_mut() {
+        let name = format!("{wanted}_zck");
+        // Listed under both names: both forms were asked for.
+        if !listed.contains(&name) && repomd.get_record(&name).is_some() {
+            *wanted = name;
+        }
+    }
+}
+
+/// Whether a record is downloaded as zchunk: with a cache directory, for
+/// records carrying a zchunk header checksum.  The record must point at a
+/// `.zck` file (the pre-1.0 format put the header checksum on the plain
+/// record), and checksum checking must be on (there is nothing else to
+/// verify the header with).
+fn zchunk_record(record: &RepoMdRecord, cachedir: bool, checksum_enabled: bool) -> bool {
+    cachedir
+        && checksum_enabled
+        && record.header_checksum.as_deref().is_some_and(|c| !c.is_empty())
+        && record.location_href.as_deref().is_some_and(|h| h.ends_with(".zck"))
+}
+
 // ---------------------------------------------------------------------------
 // perform
 // ---------------------------------------------------------------------------
@@ -922,6 +970,7 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
     }
 
     // Locate records
+    select_zchunk(handle_rc, result);
     {
         let h = handle_rc.borrow();
         let repomd = result.repomd.as_ref().unwrap();
@@ -984,6 +1033,9 @@ fn verify_local_checksums(repomd: &RepoMd, repo: &YumRepo) -> LrResult<()> {
 }
 
 fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
+    if record.header_checksum.as_deref().is_some_and(|c| !c.is_empty()) {
+        return check_zck_record_checksum(record, path);
+    }
     let (ctype_str, expected) = match (&record.checksum_type, &record.checksum) {
         (Some(t), Some(v)) if !v.is_empty() => (t.clone(), v.clone()),
         _ => return Ok(()), // no checksum -> pass
@@ -1006,6 +1058,45 @@ fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Verify a local zchunk record.  The whole-file checksum goes first: its
+/// cache can answer without reading the file.
+fn check_zck_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
+    let io_error = |e: std::io::Error| LrError::new(LrRc::Io, format!("Cannot read {path}: {e}"));
+    let zck_error = |why: &str| LrError::new(LrRc::Zck, format!("Cannot verify {path}: {why}"));
+    let file = std::fs::File::open(path)
+        .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open {path}: {e}")))?;
+
+    if let (Some(name), Some(expected)) = (&record.checksum_type, &record.checksum) {
+        let ctype = ChecksumType::from_name(name);
+        if ctype != ChecksumType::Unknown
+            && !expected.is_empty()
+            && compare_file_digest(ctype, &file, expected, None, true)?.0
+        {
+            return Ok(());
+        }
+    }
+
+    let header_type = record.header_checksum_type.as_deref().unwrap_or("");
+    if ChecksumType::from_name(header_type) == ChecksumType::Unknown {
+        return Err(LrError::new(
+            LrRc::UnknownChecksum,
+            format!("Unknown header checksum type \"{header_type}\" for {path}"),
+        ));
+    }
+    let expected = record_zck_header(record)
+        .ok_or_else(|| zck_error("no usable zchunk header checksum"))?;
+    let header = match librepo_zchunk::Header::read_from(&file, Some(&expected)) {
+        Ok(header) => header,
+        Err(librepo_zchunk::Error::Io(e)) => return Err(io_error(e)),
+        Err(e) => return Err(zck_error(&e.to_string())),
+    };
+    if librepo_zchunk::validate_data(&file, &header).map_err(io_error)? {
+        Ok(())
+    } else {
+        Err(zck_error("the data does not match its digest"))
+    }
 }
 
 /// Download a repository.
@@ -1038,6 +1129,7 @@ fn prepare_remote_records(
     // Updates extend the metadata selected from the existing result, not a
     // possibly different index now on disk or at the origin.
     if update && metadata_target {
+        select_zchunk(handle_rc, result);
         return plan_records(handle_rc, result, true);
     }
 
@@ -1184,6 +1276,7 @@ fn prepare_remote_records(
             .or_else(|| h.urls.as_ref().and_then(|u| u.first().cloned()));
     }
 
+    select_zchunk(handle_rc, result);
     plan_records(handle_rc, result, false)
 }
 
@@ -1260,12 +1353,13 @@ fn plan_records(
     let Some(repomd) = result.repomd.as_ref() else {
         return Ok(RecordPlan::default());
     };
-    let (destdir, checksum_enabled, update) = {
+    let (destdir, checksum_enabled, update, cachedir) = {
         let h = handle_rc.borrow();
         (
             h.destdir.clone().unwrap_or_default(),
             h.checks & LR_CHECK_CHECKSUM != 0,
             h.update,
+            h.cachedir.is_some(),
         )
     };
 
@@ -1298,9 +1392,10 @@ fn plan_records(
             ensure_path_within(&href, &dest, &real_destdir)?;
 
             let checksums = record_checksums(record, checksum_enabled);
+            let is_zchunk = zchunk_record(record, cachedir, checksum_enabled);
 
             let (progresscb, mirrorfailurecb) = handle_callbacks_for(&h, &record.type_);
-            let spec = TargetSpec {
+            let mut spec = TargetSpec {
                 path: href,
                 baseurl: record.location_base.clone(),
                 fn_: Some(dest.clone()),
@@ -1309,6 +1404,17 @@ fn plan_records(
                 mirrorfailurecb,
                 ..Default::default()
             };
+            if is_zchunk {
+                // prepare_repo_download_zck_target: the header checksum
+                // verifies the header, the header the chunks.
+                spec.zck_file_checksum = spec.checksums.pop();
+                spec.checksums = vec![(
+                    ChecksumType::from_name(record.header_checksum_type.as_deref().unwrap_or("")),
+                    record.header_checksum.clone().unwrap_or_default(),
+                )];
+                spec.is_zchunk = true;
+                spec.zck_header_size = record.size_header;
+            }
             plan.paths.push((record.type_.clone(), dest));
             plan.targets
                 .push(DlTarget::new(spec, Some(Rc::clone(handle_rc))));
@@ -2303,6 +2409,229 @@ mod tests {
             std::fs::read(repo.metalink.unwrap()).unwrap(),
             std::fs::read(metalink).unwrap(),
         );
+    }
+
+    mod zchunk {
+        use super::*;
+        use crate::testhttp::Server;
+        use librepo_zchunk::writer::{build, chunk_data, Built, Options};
+        use std::path::Path;
+
+        fn sha256(bytes: &[u8]) -> String {
+            librepo_zchunk::to_hex(&librepo_zchunk::HashType::Sha256.digest(bytes))
+        }
+
+        fn generation(seed: u64) -> Built {
+            let chunks: Vec<_> = (0..80)
+                .map(|i| chunk_data(if i % 9 == 0 { seed } else { 1 }, i, 700))
+                .collect();
+            build(&chunks, &Options::default())
+        }
+
+        /// repomd.xml publishing `primary` as gzip and as zchunk.
+        fn repomd(zck: &Built, zck_href: &str, plain: &[u8]) -> String {
+            format!(
+                "<repomd><revision>1</revision>\
+                 <data type='primary'><checksum type='sha256'>{plain_sum}</checksum>\
+                 <location href='repodata/primary.xml.gz'/><size>{plain_len}</size></data>\
+                 <data type='primary_zck'><checksum type='sha256'>{zck_sum}</checksum>\
+                 <header-checksum type='sha256'>{header}</header-checksum>\
+                 <location href='{zck_href}'/><size>{zck_len}</size>\
+                 <header-size>{header_size}</header-size></data></repomd>",
+                plain_sum = sha256(plain),
+                plain_len = plain.len(),
+                zck_sum = sha256(&zck.bytes),
+                header = zck.header_hex(),
+                zck_len = zck.bytes.len(),
+                header_size = zck.header_size,
+            )
+        }
+
+        fn handle(url: &str, dest: &Path, cachedir: Option<&Path>) -> Rc<RefCell<Handle>> {
+            let mut h = Handle::new().unwrap();
+            h.setopt(
+                crate::handle::lro::PROXY,
+                crate::handle::OptValue::Str(Some(String::new())),
+            )
+            .unwrap();
+            h.urls = Some(vec![url.to_string()]);
+            h.destdir = Some(dest.to_str().unwrap().to_string());
+            h.repotype = crate::handle::repotype::YUMREPO;
+            h.checks |= LR_CHECK_CHECKSUM;
+            h.yumdlist = Some(vec!["primary".into()]);
+            h.cachedir = cachedir.map(|p| p.to_str().unwrap().to_string());
+            Rc::new(RefCell::new(h))
+        }
+
+        #[test]
+        fn dlist_switches_to_zchunk_records_with_a_cache_directory() {
+            let mut result = ResultObj {
+                repo: Some(YumRepo::default()),
+                repomd: Some(RepoMd {
+                    records: ["primary", "primary_zck", "other", "other_zck", "group"]
+                        .iter()
+                        .map(|t| RepoMdRecord {
+                            type_: t.to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let h = Rc::new(RefCell::new(Handle::new().unwrap()));
+            let dlist = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            h.borrow_mut().yumdlist = dlist(&["primary", "other", "group", "updateinfo"]);
+            select_zchunk(&h, &mut result);
+            assert!(!result.repo.as_ref().unwrap().use_zchunk);
+            assert_eq!(h.borrow().yumdlist, dlist(&["primary", "other", "group", "updateinfo"]));
+
+            h.borrow_mut().cachedir = Some("/nonexistent".into());
+            select_zchunk(&h, &mut result);
+            assert!(result.repo.as_ref().unwrap().use_zchunk);
+            assert_eq!(h.borrow().yumdlist, dlist(&["primary_zck", "other_zck", "group", "updateinfo"]));
+
+            // An explicit X_zck keeps X as asked.
+            h.borrow_mut().yumdlist = dlist(&["primary", "primary_zck"]);
+            select_zchunk(&h, &mut result);
+            assert_eq!(h.borrow().yumdlist, dlist(&["primary", "primary_zck"]));
+        }
+
+        #[test]
+        fn only_zck_records_with_checksums_become_zchunk_targets() {
+            let record = |href: &str| RepoMdRecord {
+                type_: "primary_zck".into(),
+                location_href: Some(href.into()),
+                header_checksum: Some("ab".repeat(32)),
+                header_checksum_type: Some("sha256".into()),
+                ..Default::default()
+            };
+            assert!(zchunk_record(&record("repodata/x.xml.zck"), true, true));
+            assert!(!zchunk_record(&record("repodata/x.xml.zck"), false, true));
+            assert!(!zchunk_record(&record("repodata/x.xml.zck"), true, false));
+            // the pre-1.0 layout: header checksum on the gzip record
+            assert!(!zchunk_record(&record("repodata/x.xml.gz"), true, true));
+        }
+
+        #[test]
+        fn perform_fetches_only_the_delta_of_a_zchunk_record() {
+            let old = generation(2);
+            let new = generation(3);
+            let plain = b"plain primary".to_vec();
+            let href = format!("repodata/{}-primary.xml.zck", new.header_hex());
+            let server = Server::start();
+            server.put("/repo/repodata/repomd.xml", repomd(&new, &href, &plain).as_bytes());
+            server.put(&format!("/repo/{href}"), &new.bytes);
+            server.put("/repo/repodata/primary.xml.gz", &plain);
+
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache");
+            std::fs::create_dir_all(cache.join("repo-1234/repodata")).unwrap();
+            std::fs::write(cache.join("repo-1234/repodata/old-primary.xml.zck"), &old.bytes).unwrap();
+            // dnf downloads into a temporary directory inside the cache
+            let dest = cache.join("repo-1234/tmpdir");
+            std::fs::create_dir_all(&dest).unwrap();
+            let h = handle(&format!("{}/repo", server.url()), &dest, Some(&cache));
+            let mut result = ResultObj::default();
+            perform(&h, &mut result).unwrap();
+
+            let repo = result.repo.as_ref().unwrap();
+            assert!(repo.use_zchunk);
+            assert!(repo.path("primary").is_none(), "only the zchunk record is fetched");
+            let path = repo.path("primary_zck").unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), new.bytes);
+            assert_eq!(h.borrow().yumdlist, Some(vec!["primary_zck".to_string()]));
+
+            let requests = server.requests();
+            let zck: Vec<_> = requests.iter().filter(|r| r.path.ends_with(".zck")).collect();
+            assert_eq!(zck.len(), 2, "header, then the changed chunks: {requests:?}");
+            assert!(zck.iter().map(|r| r.sent).sum::<usize>() < new.bytes.len() / 3);
+
+            // The finished file carries a checksum cache entry, so a local
+            // load does not hash it again.
+            let file = std::fs::File::open(path).unwrap();
+            assert!(crate::checksum::cached_digest_matches(
+                ChecksumType::Sha256,
+                &file,
+                &sha256(&new.bytes)
+            ));
+        }
+
+        #[test]
+        fn local_zchunk_records_verify_like_c() {
+            let new = generation(3);
+            let href = format!("repodata/{}-primary.xml.zck", new.header_hex());
+            let dir = tempfile::tempdir().unwrap();
+            let repo_dir = dir.path().join("repo");
+            std::fs::create_dir_all(repo_dir.join("repodata")).unwrap();
+            let write_repomd = |zck_sum_source: &[u8]| {
+                let mut xml = repomd(&new, &href, b"plain");
+                xml = xml.replace(&sha256(&new.bytes), &sha256(zck_sum_source));
+                std::fs::write(repo_dir.join("repodata/repomd.xml"), xml).unwrap();
+            };
+            let local = |cachedir: bool| {
+                let h = handle(&format!("file://{}", repo_dir.display()), dir.path(), None);
+                {
+                    let mut h = h.borrow_mut();
+                    h.local = true;
+                    h.ignoremissing = true;
+                    h.destdir = None;
+                    if cachedir {
+                        h.cachedir = Some(dir.path().to_str().unwrap().to_string());
+                    }
+                }
+                let mut result = ResultObj::default();
+                perform(&h, &mut result).map(|()| result)
+            };
+
+            std::fs::write(repo_dir.join(&href), &new.bytes).unwrap();
+            write_repomd(&new.bytes);
+            let result = local(true).unwrap();
+            assert!(result.repo.as_ref().unwrap().path("primary_zck").is_some());
+
+            // A wrong whole-file checksum: the header digest decides for
+            // zchunk records.
+            write_repomd(b"something else");
+            assert!(local(true).is_ok());
+
+            // Damaged data fails.
+            let mut damaged = new.bytes.clone();
+            let last = damaged.len() - 5;
+            damaged[last] ^= 1;
+            std::fs::write(repo_dir.join(&href), &damaged).unwrap();
+            let err = local(true).unwrap_err();
+            assert_eq!(err.code, LrRc::Zck, "{}", err.msg);
+        }
+
+        #[test]
+        fn local_zchunk_records_tell_their_errors_apart() {
+            let new = generation(3);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("x.zck");
+            let path = path.to_str().unwrap();
+            let record = RepoMdRecord {
+                checksum: Some(sha256(b"something else")),
+                checksum_type: Some("sha256".into()),
+                header_checksum: Some(new.header_hex()),
+                header_checksum_type: Some("sha256".into()),
+                size_header: new.header_size as i64,
+                ..Default::default()
+            };
+            let code = |record: &RepoMdRecord| {
+                check_zck_record_checksum(record, path).map_err(|e| e.code)
+            };
+            assert_eq!(code(&record), Err(LrRc::Io));
+            std::fs::write(path, &new.bytes).unwrap();
+            assert_eq!(code(&record), Ok(()));
+            let with_type = |t: &str| RepoMdRecord {
+                header_checksum_type: Some(t.into()),
+                ..record.clone()
+            };
+            assert_eq!(code(&with_type("rot13")), Err(LrRc::UnknownChecksum));
+            assert_eq!(code(&with_type("md5")), Err(LrRc::Zck));
+            std::fs::write(path, &new.bytes[..new.bytes.len() - 1]).unwrap();
+            assert_eq!(code(&record), Err(LrRc::Zck));
+        }
     }
 
     /// Full local perform flow against a generated repository.

@@ -417,6 +417,11 @@ pub struct LrDownloadTarget {
     pub userdata: *mut c_void,
     pub is_zchunk: i32,
     pub range: *mut c_char,
+    // zchunk (the layout with zchunk support; zck_dl is unused)
+    pub zck_dl: *mut c_void,
+    pub zck_header_size: i64,
+    pub total_to_download: f64,
+    pub downloaded: f64,
 }
 
 // ---------------------------------------------------------------------------

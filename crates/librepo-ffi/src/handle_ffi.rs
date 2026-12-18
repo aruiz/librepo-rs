@@ -964,16 +964,20 @@ pub unsafe extern "C" fn lr_yum_repo_path(
     if repo.is_null() {
         return std::ptr::null();
     }
+    let find = |wanted: &str| unsafe {
+        glib_ffi::gslist_iter((*repo).paths)
+            .map(|data| data as *mut LrYumRepoPath)
+            .find(|&rp| !rp.is_null() && cstr((*rp).type_) == wanted)
+            .map(|rp| (*rp).path as *const c_char)
+    };
     let type_s = cstr(type_);
-    unsafe {
-        for data in glib_ffi::gslist_iter((*repo).paths) {
-            let rp = data as *mut LrYumRepoPath;
-            if !rp.is_null() && cstr((*rp).type_) == type_s {
-                return (*rp).path;
-            }
+    // A zchunk repository answers for "X" with "X_zck" when it has one.
+    if unsafe { (*repo).use_zchunk } != 0 {
+        if let Some(path) = find(&format!("{type_s}_zck")) {
+            return path;
         }
     }
-    std::ptr::null()
+    find(&type_s).unwrap_or(std::ptr::null())
 }
 
 #[no_mangle]
@@ -1375,5 +1379,41 @@ mod result_tests {
         assert!(!fixture.repo(YUM_REPO).is_null());
         assert!(!fixture.repomd(YUM_REPOMD).is_null());
         fixture.perform(Some(LrRc::AlreadyUsedResult));
+    }
+}
+
+#[cfg(test)]
+mod repo_path_tests {
+    use super::*;
+
+    unsafe fn repo_with(paths: &[(&std::ffi::CStr, &std::ffi::CStr)], use_zchunk: bool) -> *mut LrYumRepo {
+        unsafe {
+            let repo = lr_yum_repo_init();
+            for (type_, path) in paths {
+                let rp = glib_ffi::g_malloc0(std::mem::size_of::<LrYumRepoPath>()) as *mut LrYumRepoPath;
+                (*rp).type_ = glib_ffi::g_strdup(type_.as_ptr());
+                (*rp).path = glib_ffi::g_strdup(path.as_ptr());
+                (*repo).paths = glib_ffi::g_slist_append((*repo).paths, rp.cast());
+            }
+            (*repo).use_zchunk = i32::from(use_zchunk);
+            repo
+        }
+    }
+
+    #[test]
+    fn zchunk_repositories_answer_with_zck_paths() {
+        unsafe {
+            let paths = [(c"primary", c"/r/primary.xml.gz"), (c"primary_zck", c"/r/primary.xml.zck"), (c"other", c"/r/other.xml.gz")];
+            let zck = repo_with(&paths, true);
+            assert_eq!(cstr(lr_yum_repo_path(zck, c"primary".as_ptr())), "/r/primary.xml.zck");
+            assert_eq!(cstr(lr_yum_repo_path(zck, c"primary_zck".as_ptr())), "/r/primary.xml.zck");
+            assert_eq!(cstr(lr_yum_repo_path(zck, c"other".as_ptr())), "/r/other.xml.gz");
+            assert!(lr_yum_repo_path(zck, c"filelists".as_ptr()).is_null());
+            lr_yum_repo_free(zck);
+
+            let plain = repo_with(&paths, false);
+            assert_eq!(cstr(lr_yum_repo_path(plain, c"primary".as_ptr())), "/r/primary.xml.gz");
+            lr_yum_repo_free(plain);
+        }
     }
 }

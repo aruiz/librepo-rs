@@ -200,17 +200,16 @@ unsafe fn build_core_target(
             fd: t.fd,
             fn_: cstr_opt(t.fn_),
             checksums,
-            expectedsize: t.expectedsize,
+            // A zchunk download may have replaced expectedsize; origsize is
+            // the size of the whole file.
+            expectedsize: if t.is_zchunk != 0 { t.origsize } else { t.expectedsize },
             resume: t.resume != 0,
             byterangestart: t.byterangestart,
             byterangeend: t.byterangeend,
             range: cstr_opt(t.range),
             no_cache: t.no_cache != 0,
-            // The public struct does not carry the zchunk header size yet,
-            // without which a zchunk download cannot verify anything:
-            // download such targets as plain files, as before.
-            is_zchunk: false,
-            zck_header_size: 0,
+            is_zchunk: t.is_zchunk != 0,
+            zck_header_size: t.zck_header_size,
             zck_file_checksum: None,
             progresscb,
             endcb,
@@ -270,6 +269,70 @@ mod callback_tests {
     }
 }
 
+#[cfg(test)]
+mod zchunk_tests {
+    use super::*;
+    use librepo_core::checksum::ChecksumType;
+    use librepo_zchunk::writer::{build, chunk_data, Options};
+    use std::ffi::CString;
+
+    /// A zchunk target built through the C API: the header size travels in
+    /// the struct field, and expectedsize is replaced.
+    #[test]
+    fn c_api_zchunk_target_downloads_and_verifies() {
+        let chunks: Vec<_> = (0..30).map(|i| chunk_data(4, i, 600)).collect();
+        let built = build(&chunks, &Options::default());
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.zck");
+        std::fs::write(&src, &built.bytes).unwrap();
+        let url = CString::new(format!("file://{}", src.display())).unwrap();
+        for (header, ok) in [(built.header_hex(), true), ("00".repeat(32), false)] {
+            let dest = dir.path().join("dest.zck");
+            let dest_c = CString::new(dest.to_str().unwrap()).unwrap();
+            let header = CString::new(header).unwrap();
+            unsafe {
+                let checksum =
+                    crate::util_ffi::lr_downloadtargetchecksum_new(ChecksumType::Sha256.code(), header.as_ptr());
+                let checksums = glib_ffi::g_slist_append(std::ptr::null_mut(), checksum.cast());
+                let t = lr_downloadtarget_new(
+                    std::ptr::null_mut(),
+                    url.as_ptr(),
+                    std::ptr::null(),
+                    -1,
+                    dest_c.as_ptr(),
+                    checksums,
+                    0,
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    None,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    1,
+                );
+                (*t).zck_header_size = built.header_size as i64;
+                (*t).expectedsize = built.header_size as i64;
+                let mut err = std::ptr::null_mut();
+                let done = lr_download_target(t, &mut err);
+                assert_eq!(done != 0, ok);
+                if ok {
+                    assert_eq!((*t).rcode, LrRc::Ok.code());
+                    assert_eq!(std::fs::read(&dest).unwrap(), built.bytes);
+                } else {
+                    assert_eq!((*t).rcode, LrRc::Zck.code());
+                    assert!(!dest.exists());
+                    glib_ffi::g_error_free(err);
+                }
+                lr_downloadtarget_free(t);
+            }
+        }
+    }
+}
+
 unsafe fn store_outcome(ct: *mut LrDownloadTarget, core: &CoreTarget) {
     unsafe {
         let t = &mut *ct;
@@ -285,6 +348,10 @@ unsafe fn store_outcome(ct: *mut LrDownloadTarget, core: &CoreTarget) {
             Some(e) => chunk_insert(chunk, e),
             None => std::ptr::null_mut(),
         };
+        if let Some((total, downloaded)) = core.zck_progress() {
+            t.total_to_download = total;
+            t.downloaded = downloaded;
+        }
     }
 }
 
@@ -1201,6 +1268,12 @@ unsafe fn metadata_update_seed(
                 location_base: cstr_opt(record.location_base),
                 checksum: cstr_opt(record.checksum),
                 checksum_type: cstr_opt(record.checksum_type),
+                // These decide whether and how a record is fetched as zchunk.
+                header_checksum: cstr_opt(record.header_checksum),
+                header_checksum_type: cstr_opt(record.header_checksum_type),
+                timestamp: record.timestamp,
+                size: record.size,
+                size_header: record.size_header,
                 ..Default::default()
             });
             node = entry.next;
@@ -1212,6 +1285,7 @@ unsafe fn metadata_update_seed(
                 ..Default::default()
             }),
             repomd: Some(RepoMd {
+                revision: cstr_opt(repomd.revision),
                 records,
                 ..Default::default()
             }),
@@ -2010,6 +2084,39 @@ mod metadata_contract_tests {
             assert_restored(&state, &mut original);
             glib_ffi::g_error_free(err);
             lr_metadatatarget_free(target);
+        }
+    }
+
+    #[test]
+    fn metadata_update_seed_keeps_what_zchunk_needs() {
+        let text = |s: &'static std::ffi::CStr| s.as_ptr().cast_mut();
+        unsafe {
+            let mut record: LrYumRepoMdRecord = std::mem::zeroed();
+            record.type_ = text(c"primary_zck");
+            record.header_checksum = text(c"abcd");
+            record.header_checksum_type = text(c"sha256");
+            record.timestamp = 1_700_000_001;
+            record.size = 5000;
+            record.size_header = 300;
+            let mut node: glib_ffi::GSList = std::mem::zeroed();
+            node.data = (&raw mut record).cast();
+            let mut repomd: LrYumRepoMd = std::mem::zeroed();
+            repomd.revision = text(c"1700000000");
+            repomd.records = &mut node;
+            let mut repo: LrYumRepo = std::mem::zeroed();
+            repo.destdir = text(c"/nonexistent");
+            repo.repomd = text(c"/nonexistent/repomd.xml");
+            let mut target: LrMetadataTarget = std::mem::zeroed();
+            target.repo = &mut repo;
+            target.repomd = &mut repomd;
+
+            let seed = metadata_update_seed(&mut target, &Handle::new().unwrap()).unwrap();
+            let seeded = seed.repomd.unwrap();
+            assert_eq!(seeded.revision.as_deref(), Some("1700000000"));
+            let record = &seeded.records[0];
+            assert_eq!(record.header_checksum.as_deref(), Some("abcd"));
+            assert_eq!(record.header_checksum_type.as_deref(), Some("sha256"));
+            assert_eq!((record.timestamp, record.size, record.size_header), (1_700_000_001, 5000, 300));
         }
     }
 
