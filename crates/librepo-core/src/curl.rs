@@ -18,6 +18,8 @@
 #![allow(non_upper_case_globals, non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -226,6 +228,48 @@ extern "C" {
     pub fn curl_version() -> *const c_char;
 }
 
+type MultiPoll = unsafe extern "C" fn(*mut CURLM, *mut c_void, c_uint, c_int, *mut c_int) -> CURLMcode;
+
+/// Wait for socket activity or libcurl's next timer, for at most `max_wait_ms`.
+/// The caller must pass a live multi handle and a nonnegative timeout.
+pub(crate) unsafe fn wait_for_multi_activity(multi: *mut CURLM, max_wait_ms: c_int) -> CURLMcode {
+    static POLL: OnceLock<Option<MultiPoll>> = OnceLock::new();
+    let poll = POLL.get_or_init(|| {
+        // curl_multi_poll was added in 7.66. Keep older libcurl.so.4 usable.
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"curl_multi_poll".as_ptr());
+        (!symbol.is_null()).then(|| std::mem::transmute::<*mut c_void, MultiPoll>(symbol))
+    });
+    match poll {
+        Some(poll) => poll(multi, std::ptr::null_mut(), 0, max_wait_ms, std::ptr::null_mut()),
+        None => multi_wait_fallback(multi, max_wait_ms),
+    }
+}
+
+unsafe fn multi_wait_fallback(multi: *mut CURLM, max_wait_ms: c_int) -> CURLMcode {
+    let mut timer_ms: c_long = -1;
+    let rc = curl_multi_timeout(multi, &mut timer_ms);
+    if rc != CURLM_OK || timer_ms == 0 {
+        return rc;
+    }
+    let wait_ms = if timer_ms < 0 {
+        max_wait_ms
+    } else {
+        timer_ms.min(c_long::from(max_wait_ms)) as c_int
+    };
+    let started = Instant::now();
+    let mut ready = 0;
+    let rc = curl_multi_wait(multi, std::ptr::null_mut(), 0, wait_ms, &mut ready);
+    if rc == CURLM_OK && ready == 0 {
+        // With no sockets curl_multi_wait can return immediately. When it
+        // already waited for the timer, do not add another delay.
+        let remaining = Duration::from_millis(wait_ms as u64).saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+        }
+    }
+    rc
+}
+
 // ---------------------------------------------------------------------------
 // Safe wrappers
 // ---------------------------------------------------------------------------
@@ -336,6 +380,21 @@ mod tests {
         assert!(!easy.is_null());
         assert_eq!(setopt_str(easy, CURLOPT_URL, "http://example.com"), CURLE_OK);
         unsafe { curl_easy_cleanup(easy) };
+    }
+
+    #[test]
+    fn multi_wait_honors_timeout_without_sockets() {
+        global_init();
+        for wait in [wait_for_multi_activity, multi_wait_fallback] {
+            let multi = unsafe { curl_multi_init() };
+            assert!(!multi.is_null());
+            let start = Instant::now();
+            let rc = unsafe { wait(multi, 15) };
+            let elapsed = start.elapsed();
+            unsafe { curl_multi_cleanup(multi) };
+            assert_eq!(rc, CURLM_OK);
+            assert!(elapsed >= Duration::from_millis(10), "returned after {elapsed:?}");
+        }
     }
 
     #[test]

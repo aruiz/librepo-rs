@@ -12,7 +12,7 @@
 //! streaming checksums, byte-range windows and callback propagation.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -163,11 +163,24 @@ struct MirrorStat {
 struct HandleBatch {
     mirrors: Vec<MirrorStat>,
     maxspeed: i64,
+    running_transfers: i64,
     offline: bool,
     template: *mut CURL,
     share: *mut CURLSH,
     httpheader: Vec<String>,
     preservetime: bool,
+}
+
+impl HandleBatch {
+    fn adjust_running_transfers(&mut self, delta: i64) -> Option<i64> {
+        self.running_transfers += delta;
+        if self.maxspeed <= 0 || self.running_transfers == 0 {
+            None
+        } else {
+            // ceil(maxspeed / n), without floating-point rounding or overflow.
+            Some(1 + (self.maxspeed - 1) / self.running_transfers)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -424,6 +437,7 @@ struct Batch<'t, 'a> {
     persist_checksum_cache: bool,
     handles: HashMap<u64, HandleBatch>,
     targets: &'t mut Vec<Target<'a>>,
+    pending: VecDeque<usize>,
     running: Vec<Box<TransferState<'a>>>,
     multi: *mut CURLM,
 }
@@ -452,6 +466,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             t.cb_return_code = CbReturn::Ok;
         }
 
+        self.pending.extend(0..self.targets.len());
         let result = self.event_loop();
 
         // Tear down still-running transfers on batch error
@@ -525,29 +540,30 @@ impl<'t, 'a> Batch<'t, 'a> {
                 break;
             }
 
-            let mut timeout_ms: std::ffi::c_long = 1000;
-            unsafe { curl_multi_timeout(self.multi, &mut timeout_ms) };
-            if timeout_ms <= 0 {
-                continue; // busy re-perform
+            // Ask curl_multi_timeout() before waiting and go straight back
+            // to curl_multi_perform() when it returns 0: curl already has
+            // work pending.  Calling curl_multi_poll() unconditionally
+            // instead issues a zero-timeout poll() on every iteration
+            // (~1,200 per local pass instead of 45).  Keep waiting (<= 500
+            // ms) when it returns -1 to rule out a busy loop.
+            let mut timer_ms: std::ffi::c_long = -1;
+            let trc = unsafe { curl_multi_timeout(self.multi, &mut timer_ms) };
+            if trc != CURLM_OK {
+                return Err(LrError::new(
+                    LrRc::CurlM,
+                    format!("curl_multi_timeout() error: {}", trc),
+                ));
             }
-            if timeout_ms > 500 {
-                timeout_ms = 500;
+            if timer_ms == 0 {
+                continue;
             }
-            let mut numfds: std::ffi::c_int = 0;
-            let rc = unsafe {
-                curl_multi_wait(self.multi, std::ptr::null_mut(), 0, timeout_ms as _, &mut numfds)
-            };
+
+            // Bound the wait so interrupts are still observed without socket activity.
+            let rc = unsafe { wait_for_multi_activity(self.multi, 500) };
             if rc != CURLM_OK {
                 return Err(LrError::new(
                     LrRc::CurlM,
-                    format!("curl_multi_wait() error: {}", rc),
-                ));
-            }
-            if numfds == 0 {
-                // curl is not interested in any fd (e.g. rate limiting):
-                // sleep briefly to avoid a busy loop.
-                std::thread::sleep(std::time::Duration::from_millis(
-                    timeout_ms.min(100) as u64,
+                    format!("Error waiting for curl multi activity: {}", rc),
                 ));
             }
         }
@@ -556,129 +572,118 @@ impl<'t, 'a> Batch<'t, 'a> {
 
     /// Fill free slots up to max_parallel_connections.
     fn prepare_next_transfers(&mut self) -> LrResult<()> {
+        let mut deferred = Vec::new();
         while self.running.len() < self.opts.max_parallel_connections {
-            let before = self.running.len();
-            self.select_and_start_next_target()?;
-            if self.running.len() == before {
-                break; // nothing more to start right now
+            let Some(idx) = self.pending.pop_front() else {
+                break;
+            };
+            if !self.try_start_target(idx)? {
+                deferred.push(idx);
             }
+        }
+        // Retry busy targets after a completion, preserving their original priority.
+        for idx in deferred.into_iter().rev() {
+            self.pending.push_front(idx);
         }
         Ok(())
     }
 
-    /// `set_max_speeds_to_transfers`: for each handle with maxspeed > 0,
-    /// each running transfer gets MAX_RECV_SPEED_LARGE = ceil(maxspeed/n).
-    fn set_max_speeds(&self) {
-        let mut counts: HashMap<u64, usize> = HashMap::new();
-        for t in &self.running {
-            *counts.entry(t.handle_id).or_insert(0) += 1;
-        }
-        for t in &self.running {
-            if let Some(hb) = self.handles.get(&t.handle_id) {
-                if hb.maxspeed > 0 {
-                    let n = *counts.get(&t.handle_id).unwrap_or(&1);
-                    let per = (hb.maxspeed as f64 / n as f64).ceil() as i64;
-                    unsafe {
-                        curl_easy_setopt(t.easy, CURLOPT_MAX_RECV_SPEED_LARGE, per);
-                    }
-                }
-            }
+    /// Rebalance only the affected handle after a transfer is added or removed.
+    fn redistribute_speed(&mut self, handle_id: u64, delta: i64) {
+        let Some(limit) = self
+            .handles
+            .get_mut(&handle_id)
+            .and_then(|handle| handle.adjust_running_transfers(delta))
+        else {
+            return;
+        };
+        for transfer in self.running.iter().filter(|t| t.handle_id == handle_id) {
+            setopt_i64(transfer.easy, CURLOPT_MAX_RECV_SPEED_LARGE, limit);
         }
     }
 
-    /// `select_next_target`: find the next WAITING target and start it.
-    fn select_and_start_next_target(&mut self) -> LrResult<()> {
-        for idx in 0..self.targets.len() {
-            if self.targets[idx].phase != Phase::Waiting {
-                continue;
-            }
-            let t = &self.targets[idx];
-            let complete_url_in_path = t.spec.path.contains("://");
+    /// False means the target is still waiting for a suitable mirror to free up.
+    fn try_start_target(&mut self, idx: usize) -> LrResult<bool> {
+        let t = &self.targets[idx];
+        let complete_url_in_path = t.spec.path.contains("://");
 
-            if t.spec.baseurl.is_none() && complete_url_in_path {
-                let url = t.spec.path.clone();
-                return self.prepare_transfer(idx, None, url);
-            }
-            if let Some(baseurl) = t.spec.baseurl.clone() {
-                let full = pathconcat(&[&baseurl, &t.spec.path]);
-                return self.prepare_transfer(idx, None, full);
-            }
+        if t.spec.baseurl.is_none() && complete_url_in_path {
+            let url = t.spec.path.clone();
+            return self.prepare_transfer(idx, None, url).map(|()| true);
+        }
+        if let Some(baseurl) = t.spec.baseurl.clone() {
+            let full = pathconcat(&[&baseurl, &t.spec.path]);
+            return self.prepare_transfer(idx, None, full).map(|()| true);
+        }
 
-            // Mirror-based
-            let handle_rc = t.handle.clone();
-            let handle_id = match &handle_rc {
-                Some(h) => h.borrow().id,
-                None => {
-                    return Err(LrError::new(
-                        LrRc::NoUrl,
-                        "Empty mirrorlist and no basepath specified!",
-                    ));
-                }
-            };
-            if !self.handles.contains_key(&handle_id)
-                || self.handles.get(&handle_id).unwrap().mirrors.is_empty()
-            {
+        // Mirror-based
+        let handle_rc = t.handle.clone();
+        let handle_id = match &handle_rc {
+            Some(h) => h.borrow().id,
+            None => {
                 return Err(LrError::new(
                     LrRc::NoUrl,
                     "Empty mirrorlist and no basepath specified!",
                 ));
             }
+        };
+        if !self.handles.contains_key(&handle_id)
+            || self.handles.get(&handle_id).unwrap().mirrors.is_empty()
+        {
+            return Err(LrError::new(
+                LrRc::NoUrl,
+                "Empty mirrorlist and no basepath specified!",
+            ));
+        }
 
-            match self.select_suitable_mirror(idx, handle_id) {
-                Ok(Some(mirror_id)) => {
-                    self.set_max_speeds();
-                    let mirror_url = self
-                        .handles
-                        .get(&handle_id)
-                        .and_then(|h| h.mirrors.iter().find(|m| m.id == mirror_id))
-                        .map(|m| m.url.clone())
-                        .unwrap_or_default();
-                    let full = pathconcat(&[&mirror_url, &t.spec.path]);
+        match self.select_suitable_mirror(idx, handle_id) {
+            Ok(Some(mirror_id)) => {
+                let mirror_url = self
+                    .handles
+                    .get(&handle_id)
+                    .and_then(|h| h.mirrors.iter().find(|m| m.id == mirror_id))
+                    .map(|m| m.url.clone())
+                    .unwrap_or_default();
+                let full = pathconcat(&[&mirror_url, &t.spec.path]);
 
-                    // LRO_OFFLINE: remote URLs are ignored
-                    let offline = self.handles.get(&handle_id).map(|h| h.offline).unwrap_or(false);
-                    if offline && !is_local_path(&full) {
-                        self.targets[idx].phase = Phase::Failed;
-                        let msg = format!("Offline mode: remote url: {}", full);
-                        let cb_rc = self.call_endcb(idx, TransferStatus::Error, Some(&msg));
-                        self.targets[idx].rcode = LrRc::NoUrl;
-                        self.targets[idx].err = Some(msg.clone());
-                        self.targets[idx].cb_return_code = cb_rc;
-                        if self.failfast || cb_rc == CbReturn::Error {
-                            return Err(LrError::new(LrRc::NoUrl, msg));
-                        }
-                        continue;
-                    }
-
-                    return self.prepare_transfer(idx, Some(mirror_id), full);
-                }
-                Ok(None) => {
-                    // All suitable mirrors busy this round: stop scheduling
-                    // for now (targets stay WAITING).
-                    return Ok(());
-                }
-                Err(()) => {
-                    // No suitable mirror at all
+                // LRO_OFFLINE: remote URLs are ignored
+                let offline = self.handles.get(&handle_id).map(|h| h.offline).unwrap_or(false);
+                if offline && !is_local_path(&full) {
                     self.targets[idx].phase = Phase::Failed;
-                    let msg = "No more mirrors to try - All mirrors were already \
-                               tried without success"
-                        .to_string();
+                    let msg = format!("Offline mode: remote url: {}", full);
                     let cb_rc = self.call_endcb(idx, TransferStatus::Error, Some(&msg));
                     self.targets[idx].rcode = LrRc::NoUrl;
                     self.targets[idx].err = Some(msg.clone());
                     self.targets[idx].cb_return_code = cb_rc;
                     if self.failfast || cb_rc == CbReturn::Error {
-                        return Err(LrError::new(
-                            LrRc::NoUrl,
-                            "Cannot download, all mirrors were already tried \
-                             without success",
-                        ));
+                        return Err(LrError::new(LrRc::NoUrl, msg));
                     }
-                    continue;
+                    return Ok(true);
                 }
+
+                self.prepare_transfer(idx, Some(mirror_id), full).map(|()| true)
+            }
+            Ok(None) => Ok(false),
+            Err(()) => {
+                // No suitable mirror at all
+                self.targets[idx].phase = Phase::Failed;
+                let msg = "No more mirrors to try - All mirrors were already \
+                           tried without success"
+                    .to_string();
+                let cb_rc = self.call_endcb(idx, TransferStatus::Error, Some(&msg));
+                self.targets[idx].rcode = LrRc::NoUrl;
+                self.targets[idx].err = Some(msg.clone());
+                self.targets[idx].cb_return_code = cb_rc;
+                if self.failfast || cb_rc == CbReturn::Error {
+                    return Err(LrError::new(
+                        LrRc::NoUrl,
+                        "Cannot download, all mirrors were already tried \
+                         without success",
+                    ));
+                }
+                Ok(true)
             }
         }
-        Ok(())
     }
 
     /// `select_suitable_mirror`: Ok(Some(id)) = selected, Ok(None) = all
@@ -695,6 +700,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             1
         };
 
+        let mut busy = false;
         for pass in 0..max_passes {
             let mut mirrors_iterated: i64 = 0;
             for m in &hb.mirrors {
@@ -733,12 +739,17 @@ impl<'t, 'a> Batch<'t, 'a> {
                     self.opts.max_connection_per_host
                 };
                 if allowed >= 0 && m.running_transfers >= allowed {
-                    continue; // busy this round
+                    busy = true;
+                    continue;
                 }
                 return Ok(Some(m.id));
             }
         }
-        Err(())
+        if busy {
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
     /// Build the curl easy handle for one attempt and add it to multi.
@@ -748,8 +759,6 @@ impl<'t, 'a> Batch<'t, 'a> {
         mirror_id: Option<u32>,
         mut full_url: String,
     ) -> LrResult<()> {
-        self.set_max_speeds();
-
         let handle_rc = self.targets[idx].handle.clone();
         let handle_id = match &handle_rc {
             Some(h) => h.borrow().id,
@@ -855,49 +864,14 @@ impl<'t, 'a> Batch<'t, 'a> {
             original_offset = self.targets[idx].original_offset;
         }
 
-        // Streaming checksum (prepare_transfer_checksum): active when the
-        // received data + existing prefix constitute the whole file.
-        let mut chk_ctx: Option<ChecksumCtx> = None;
-        {
-            let t = &self.targets[idx];
-            let no_range =
-                t.spec.range.is_none() && t.spec.byterangestart <= 0 && t.spec.byterangeend <= 0;
-            if !t.spec.is_zchunk && no_range && !t.spec.checksums.is_empty() {
-                if let Some((ctype, _)) = t
-                    .spec
-                    .checksums
-                    .iter()
-                    .find(|(ty, v)| *ty != ChecksumType::Unknown && !v.is_empty())
-                {
-                    let fsize = file
-                        .as_ref()
-                        .and_then(|f| f.metadata().ok())
-                        .map(|m| m.len() as i64)
-                        .unwrap_or(-1);
-                    if fsize == original_offset {
-                        if let Ok(mut ctx) = ChecksumCtx::new(*ctype) {
-                            if original_offset > 0 {
-                                if let Some(f) = &file {
-                                    if ctx
-                                        .update_fd(f.try_clone().expect("dup fd"), original_offset)
-                                        .is_err()
-                                    {
-                                        if let Ok(fresh) = ChecksumCtx::new(*ctype) {
-                                            ctx = fresh;
-                                        }
-                                    }
-                                }
-                            }
-                            chk_ctx = Some(ctx);
-                        }
-                    }
-                }
-            }
-        }
-        // Rewind stream to the write offset (update_fd moved the position)
-        if let Some(f) = file.as_mut() {
-            let _ = f.seek(SeekFrom::Start(original_offset.max(0) as u64));
-        }
+        // The resume bookkeeping sentinel (-1) is not a file offset.
+        let write_offset = original_offset.max(0);
+        let chk_ctx = file.as_mut().and_then(|f| {
+            let ctx = streaming_checksum(&self.targets[idx].spec, f, write_offset);
+            // Prefix hashing can move the offset, including on failure.
+            f.seek(SeekFrom::Start(write_offset as u64)).ok()?;
+            ctx
+        });
 
         // HTTP headers slist (handle headers + no_cache)
         let mut slist: *mut curl_slist = std::ptr::null_mut();
@@ -1025,6 +999,7 @@ impl<'t, 'a> Batch<'t, 'a> {
 
         self.targets[idx].phase = Phase::Running;
         self.running.push(ts);
+        self.redistribute_speed(handle_id, 1);
         Ok(())
     }
 
@@ -1091,6 +1066,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             }
         }
         drop(ts);
+        self.redistribute_speed(handle_id, -1);
 
         // Mirror statistics + tried_mirrors
         let success = transfer_err.is_none();
@@ -1262,6 +1238,9 @@ impl<'t, 'a> Batch<'t, 'a> {
             if can_retry {
                 // The file is left untouched on retry.
                 self.targets[idx].phase = Phase::Waiting;
+                // The old scan retried in original target order, before later targets.
+                let pos = self.pending.partition_point(|&next| next < idx);
+                self.pending.insert(pos, idx);
                 Ok(())
             } else {
                 self.targets[idx].phase = Phase::Failed;
@@ -1486,6 +1465,30 @@ impl<'t, 'a> Batch<'t, 'a> {
     }
 }
 
+/// Stream only when the prefix and incoming bytes account for the whole file.
+fn streaming_checksum(
+    spec: &TargetSpec,
+    file: &std::fs::File,
+    write_offset: i64,
+) -> Option<ChecksumCtx> {
+    if spec.is_zchunk || spec.range.is_some() || spec.byterangestart > 0 || spec.byterangeend > 0 {
+        return None;
+    }
+    let (kind, _) = spec
+        .checksums
+        .iter()
+        .find(|(kind, value)| *kind != ChecksumType::Unknown && !value.is_empty())?;
+    if file.metadata().ok()?.len() != write_offset as u64 {
+        return None;
+    }
+    let mut ctx = ChecksumCtx::new(*kind).ok()?;
+    if write_offset > 0 {
+        // If the prefix cannot be hashed, fall back to whole-file verification.
+        ctx.update_fd(file.try_clone().ok()?, write_offset).ok()?;
+    }
+    Some(ctx)
+}
+
 fn open_target_file(spec: &TargetSpec) -> LrResult<(Option<std::fs::File>, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
     if spec.fd >= 0 {
@@ -1571,6 +1574,7 @@ pub fn download<'a>(
             HandleBatch {
                 mirrors,
                 maxspeed: h.maxspeed,
+                running_transfers: 0,
                 offline: h.offline,
                 template: h.curl_handle,
                 share: h.curl_share,
@@ -1591,6 +1595,7 @@ pub fn download<'a>(
         persist_checksum_cache,
         handles,
         targets,
+        pending: VecDeque::new(),
         running: Vec::new(),
         multi,
     };
@@ -1688,7 +1693,58 @@ mod tests {
         let err = download(&mut targets, true, true).unwrap_err();
         assert_eq!(err.code, LrRc::BadChecksum);
         assert_eq!(targets[0].rcode, LrRc::BadChecksum);
-        assert!(targets[0].err.as_deref().unwrap().contains("Download failed"));
+        assert!(targets[0]
+            .err
+            .as_deref()
+            .unwrap()
+            .contains("Download failed"));
+    }
+
+    #[test]
+    fn fresh_download_streams_checksum_without_reading_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        std::fs::write(&src, b"abcd").unwrap();
+        // Write-only: a second pass over the downloaded bytes would fail.
+        let file = std::fs::File::create(&dst).unwrap();
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: format!("file://{}", src.display()),
+                fd: file.as_raw_fd(),
+                checksums: vec![(
+                    ChecksumType::Sha256,
+                    "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589".into(),
+                )],
+                ..Default::default()
+            },
+            None,
+        )];
+        download(&mut targets, true, false).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn streaming_checksum_requires_a_readable_prefix_and_no_existing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.txt");
+        std::fs::write(&path, b"ab").unwrap();
+        let spec = TargetSpec {
+            checksums: vec![(ChecksumType::Sha256, "expected".into())],
+            ..Default::default()
+        };
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(streaming_checksum(&spec, &write_only, 2).is_none());
+
+        let readable = std::fs::File::open(&path).unwrap();
+        assert!(streaming_checksum(&spec, &readable, 0).is_none());
+        let mut ctx = streaming_checksum(&spec, &readable, 2).unwrap();
+        ctx.update(b"cd");
+        assert_eq!(
+            ctx.final_hex(),
+            "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
+        );
     }
 
     #[test]
@@ -1772,6 +1828,126 @@ mod tests {
         )];
         download(&mut targets, true, true).unwrap();
         assert_eq!(targets[0].rcode, LrRc::Ok);
+    }
+
+    #[test]
+    fn busy_mirror_defers_targets_without_blocking_other_mirrors() {
+        let source = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let completion_order = RefCell::new(Vec::new());
+        let make_handle = |mirror: &str| {
+            let path = source.path().join(mirror);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("file"), mirror).unwrap();
+            let mut handle = Handle::new().unwrap();
+            handle.maxparalleldownloads = 3;
+            handle.maxdownloadspermirror = 1;
+            handle.internal_mirrorlist.push(InternalMirror {
+                url: format!("file://{}", path.display()),
+                preference: 0,
+                protocol: Protocol::File,
+            });
+            Rc::new(RefCell::new(handle))
+        };
+        let mirror_a = make_handle("a");
+        let mirror_b = make_handle("b");
+        let mut targets = Vec::new();
+        for (index, handle) in [&mirror_a, &mirror_a, &mirror_a, &mirror_b]
+            .into_iter()
+            .enumerate()
+        {
+            let completion_order = &completion_order;
+            targets.push(Target::new(
+                TargetSpec {
+                    path: "file".into(),
+                    fn_: Some(dest.path().join(index.to_string()).to_str().unwrap().into()),
+                    endcb: Some(Box::new(move |status, _| {
+                        if status == TransferStatus::Successful {
+                            completion_order.borrow_mut().push(index);
+                        }
+                        CbReturn::Ok
+                    })),
+                    ..Default::default()
+                },
+                Some(Rc::clone(handle)),
+            ));
+        }
+        download(&mut targets, true, false).unwrap();
+        assert!(targets.iter().all(|target| target.rcode == LrRc::Ok));
+        let order = completion_order.borrow();
+        assert_eq!(order.len(), 4);
+        assert!(order.iter().position(|&i| i == 3).unwrap() < 2, "{order:?}");
+    }
+
+    #[test]
+    fn bandwidth_share_tracks_starts_and_completions_per_handle() {
+        let mut handle = HandleBatch {
+            mirrors: Vec::new(),
+            maxspeed: i64::MAX,
+            running_transfers: 0,
+            offline: false,
+            template: std::ptr::null_mut(),
+            share: std::ptr::null_mut(),
+            httpheader: Vec::new(),
+            preservetime: false,
+        };
+        assert_eq!(handle.adjust_running_transfers(1), Some(i64::MAX));
+        assert_eq!(handle.adjust_running_transfers(1), Some(i64::MAX / 2 + 1));
+        assert_eq!(handle.adjust_running_transfers(-1), Some(i64::MAX));
+        assert_eq!(handle.adjust_running_transfers(-1), None);
+
+        handle.maxspeed = 0;
+        assert_eq!(handle.adjust_running_transfers(1), None);
+        assert_eq!(handle.adjust_running_transfers(-1), None);
+    }
+
+    #[test]
+    fn pending_queue_retries_before_later_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let source = dir.path().join("source");
+        std::fs::create_dir(&missing).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"content").unwrap();
+
+        let mut handle = Handle::new().unwrap();
+        handle.maxparalleldownloads = 1;
+        for path in [missing, source] {
+            handle.internal_mirrorlist.push(InternalMirror {
+                url: format!("file://{}", path.display()),
+                preference: 0,
+                protocol: Protocol::File,
+            });
+        }
+        let handle = Rc::new(RefCell::new(handle));
+        let events = RefCell::new(Vec::new());
+        let mut targets = Vec::new();
+        for idx in 0..2 {
+            let events = &events;
+            targets.push(Target::new(
+                TargetSpec {
+                    path: "file".into(),
+                    fn_: Some(dir.path().join(idx.to_string()).to_str().unwrap().into()),
+                    mirrorfailurecb: Some(Box::new(move |_, _| {
+                        events.borrow_mut().push((idx, "mirror failure"));
+                        CbReturn::Ok
+                    })),
+                    endcb: Some(Box::new(move |status, _| {
+                        if status == TransferStatus::Successful {
+                            events.borrow_mut().push((idx, "done"));
+                        }
+                        CbReturn::Ok
+                    })),
+                    ..Default::default()
+                },
+                Some(Rc::clone(&handle)),
+            ));
+        }
+        download(&mut targets, true, false).unwrap();
+        let events = events.borrow();
+        assert_eq!(events[0], (0, "mirror failure"));
+        assert_eq!(events[1], (0, "done"));
+        assert_eq!(events.last(), Some(&(1, "done")));
     }
 
     #[test]
