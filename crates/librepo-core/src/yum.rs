@@ -158,7 +158,9 @@ fn download_url_attempt(
         ..Default::default()
     };
     let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
-    let run = downloader::download(&mut targets, true, false);
+    // These targets (mirrorlist/metalink) carry no checksums, so whether to
+    // persist the checksum cache makes no difference.
+    let run = downloader::download(&mut targets, true, true);
     if run.is_ok() {
         // Rewind the caller's fd without taking ownership.
         unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
@@ -859,7 +861,8 @@ fn check_md_record_checksum(record: &RepoMdRecord, path: &str) -> LrResult<()> {
     }
     let file = std::fs::File::open(path)
         .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open {}: {}", path, e)))?;
-    let (matches, _) = checksum_fd_compare(ctype, file, &expected, false)?;
+    // Ask the checksum cache first, fill it on a miss.
+    let (matches, _) = checksum_fd_compare(ctype, file, &expected, true)?;
     if !matches {
         return Err(LrError::new(
             LrRc::BadChecksum,
@@ -949,7 +952,8 @@ fn prepare_remote_records(
             ..Default::default()
         };
         let mut targets = vec![DlTarget::new(spec, Some(Rc::clone(handle_rc)))];
-        downloader::download(&mut targets, true, false)
+        // Metalink-supplied checksums get cached.
+        downloader::download(&mut targets, true, true)
             .map_err(|e| LrError::new(e.code, format!("Cannot download repomd.xml: {}", e.msg)))?;
         // The downloader closes its duplicate; close the original here.
         drop(file);
@@ -993,7 +997,7 @@ fn prepare_remote_records(
                 ..Default::default()
             };
             let mut targets = vec![DlTarget::new(spec, None)];
-            let download = downloader::download(&mut targets, true, false);
+            let download = downloader::download(&mut targets, true, true);
             drop(sig_file);
             match download {
                 Ok(()) => {
@@ -1185,6 +1189,14 @@ fn download_repo_metadata(
     counts: Option<Rc<dyn Fn(RecordCount)>>,
 ) -> LrResult<()> {
     let RecordPlan { mut targets, paths } = plan;
+    if counts.is_none() {
+        // The user callback receives per-repository sums, not interleaved
+        // per-file values.
+        let sum = Rc::new(Cell::new((0.0, 0.0)));
+        for target in &mut targets {
+            wrap_multi_progress(&mut target.spec, Rc::clone(&sum));
+        }
+    }
     if let Some(counts) = &counts {
         counts(RecordCount::Planned(targets.len()));
         let progress = Rc::new(Cell::new((0.0, 0.0)));
@@ -1223,42 +1235,49 @@ fn download_repo_metadata(
     record_errors(errors)
 }
 
-fn aggregate_record_progress(spec: &mut TargetSpec<'_>, sum: Rc<Cell<(f64, f64)>>) {
-    if let Some(mut progress) = spec.progresscb.take() {
-        let record = Rc::new(Cell::new((0.0, 0.0)));
-        let progress_record = Rc::clone(&record);
-        let progress_sum = Rc::clone(&sum);
-        spec.progresscb = Some(Box::new(move |total, now| {
-            let (total, now) = replace_record_progress(&progress_sum, &progress_record, total, now);
-            progress(total, now)
-        }));
-        let mut mirror_failure = spec.mirrorfailurecb.take();
-        spec.mirrorfailurecb = Some(Box::new(move |message, url| {
-            replace_record_progress(&sum, &record, 0.0, 0.0);
-            mirror_failure
-                .as_mut()
-                .map_or(CbReturn::Ok, |cb| cb(message, url))
-        }));
-    }
+/// Per-repository progress aggregation.  Every target keeps its last-seen
+/// `(total, now)`; a `(0.0, 0.0)` pulse is emitted when a target's total
+/// changes or its byte count goes backwards (a mirror retry), and
+/// afterwards the user callback receives the sum over all targets, with the
+/// total clamped up to the downloaded bytes.
+fn wrap_multi_progress(spec: &mut TargetSpec<'_>, sum: Rc<Cell<(f64, f64)>>) {
+    let Some(mut user_cb) = spec.progresscb.take() else {
+        return;
+    };
+    let state = Rc::new(Cell::new((0.0, 0.0)));
+    spec.progresscb = Some(Box::new(move |total: f64, now: f64| -> CbReturn {
+        let (old_total, old_downloaded) = state.get();
+        let pulse = old_downloaded > now || old_total != total;
+        // Fold this target's update into the running sum before the
+        // pulse (the pulse's arguments are literal zeros, the sums are
+        // not part of its signature).
+        let (sum_total, sum_now) = sum.get();
+        sum.set((
+            sum_total - old_total + total,
+            sum_now - old_downloaded + now,
+        ));
+        state.set((total, now));
+        if pulse {
+            let rc = user_cb(0.0, 0.0);
+            if rc != CbReturn::Ok {
+                return rc;
+            }
+        }
+        let (sum_total, sum_now) = sum.get();
+        user_cb(sum_total.max(sum_now), sum_now)
+    }));
+    // A pure pass-through: the failed attempt's contribution is dropped
+    // lazily, by the pulse of the retry's first progress callback (its
+    // `now` is behind the failed attempt's).
 }
 
-fn replace_record_progress(
-    sum: &Cell<(f64, f64)>,
-    record: &Cell<(f64, f64)>,
-    total: f64,
-    now: f64,
-) -> (f64, f64) {
-    // Unknown totals still contribute at least the bytes already received.
-    let total = total.max(now);
-    let (old_total, old_now) = record.replace((total, now));
-    let (sum_total, sum_now) = sum.get();
-    let current = (sum_total - old_total + total, sum_now - old_now + now);
-    sum.set(current);
-    current
+fn aggregate_record_progress(spec: &mut TargetSpec<'_>, sum: Rc<Cell<(f64, f64)>>) {
+    wrap_multi_progress(spec, sum);
 }
 
 fn download_records(targets: &mut Vec<DlTarget<'_>>) -> LrResult<()> {
-    downloader::download(targets, false, false).map_err(|e| {
+    // Verified records go into the checksum cache.
+    downloader::download(targets, false, true).map_err(|e| {
         LrError::new(
             e.code,
             format!("Yum repo downloading error: Downloading error: {}", e.msg),
@@ -1299,7 +1318,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_progress_replaces_interleaved_samples_and_resets_failed_attempt() {
+    fn metadata_progress_sums_per_repository_and_pulses_on_retry() {
+        // A (0, 0) pulse when a target's total changes or its byte count
+        // goes backwards, then the sum over all targets with the total
+        // clamped up to the downloaded bytes.
         let sum = Rc::new(Cell::new((0.0, 0.0)));
         let events = Rc::new(RefCell::new(Vec::new()));
         let make_spec = || {
@@ -1318,27 +1340,29 @@ mod tests {
         let (mut a, mut b) = (make_spec(), make_spec());
         let a_progress = a.progresscb.as_mut().unwrap();
         let b_progress = b.progresscb.as_mut().unwrap();
-        a_progress(10.0, 4.0);
-        b_progress(0.0, 3.0); // unknown content length
+        a_progress(10.0, 4.0); // first sample: total becomes known -> pulse
+        b_progress(0.0, 3.0); // unknown content length, no pulse
         a_progress(10.0, 4.0); // repeated cumulative sample
-        b_progress(0.0, 6.0);
+        b_progress(0.0, 6.0); // b's total still unknown: 10 -> 12 clamp
         assert_eq!(
             a.mirrorfailurecb.as_mut().unwrap()("error", "url"),
             CbReturn::Abort
         );
-        b_progress(0.0, 8.0); // retain only the other record's contribution
-        a_progress(6.0, 2.0); // next attempt's curl sample, not the sum of both attempts
+        b_progress(0.0, 8.0); // mirror failure does not reset; sum keeps a's stale attempt
+        a_progress(6.0, 2.0); // retry: smaller total and bytes -> pulse drops the stale attempt
         a_progress(6.0, 6.0);
         assert_eq!(
             *events.borrow(),
             [
+                (0.0, 0.0),  // a: total changed
                 (10.0, 4.0),
-                (13.0, 7.0),
-                (13.0, 7.0),
-                (16.0, 10.0),
-                (8.0, 8.0),
-                (14.0, 10.0),
-                (14.0, 14.0)
+                (10.0, 7.0),
+                (10.0, 7.0),
+                (10.0, 10.0),
+                (12.0, 12.0), // downloaded > totalsize -> clamp
+                (0.0, 0.0),   // a: retry after mirror failure
+                (10.0, 10.0),
+                (14.0, 14.0),
             ],
         );
     }
