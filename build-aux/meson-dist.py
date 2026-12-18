@@ -22,12 +22,14 @@ Single-step pipeline driven by meson's custom_target:
 
 import argparse
 import os
+from pathlib import Path
+import shlex
 import subprocess
 import sys
 
 
 def run(cmd, **kwargs):
-    print("+ " + " ".join(cmd), file=sys.stderr)
+    print("+ " + " ".join(map(shlex.quote, cmd)), file=sys.stderr)
     return subprocess.run(cmd, check=True, **kwargs)
 
 
@@ -47,7 +49,16 @@ def main():
                         help="output path for librepo.so.0")
     parser.add_argument("--debug", required=True,
                         help="output path for the librepo.so.0.debug companion")
+    parser.add_argument('--pgo-stage', choices=['off', 'control', 'throughput', 'generate', 'use'],
+                        default='off', help='internal to run-pgo.py')
+    parser.add_argument('--pgo-profile', type=Path, help='absolute merged profile for use stage')
     args = parser.parse_args()
+    if args.pgo_stage == 'use':
+        if not (args.pgo_profile and args.pgo_profile.is_absolute()
+                and args.pgo_profile.is_file() and args.pgo_profile.stat().st_size):
+            parser.error('use requires an absolute, nonempty --pgo-profile file')
+    elif args.pgo_profile:
+        parser.error('--pgo-profile requires --pgo-stage use')
 
     so = os.path.abspath(args.so)
     debug = os.path.abspath(args.debug)
@@ -56,10 +67,52 @@ def main():
     os.makedirs(args.target_dir, exist_ok=True)
 
     # 1. Rust static library (includes the C shim).
-    run([args.cargo, "build", "--release", "-p", "librepo-ffi",
-         "--target-dir", args.target_dir],
-        cwd=args.src_root)
-    staticlib = os.path.join(args.target_dir, "release", "librepo.a")
+    cargo = [args.cargo, 'build', '--release', '-p', 'librepo-ffi']
+    target_dir = args.target_dir
+    env = None
+    target = []
+    profiler_link = []
+    if args.pgo_stage != 'off':
+        # An explicit target keeps codegen flags off host build scripts. Keep
+        # mode-specific intermediates even if a Meson build is reconfigured.
+        env = os.environ.copy()
+        report = run([env.get('RUSTC', 'rustc'), '-vV'], cwd=args.src_root,
+                     capture_output=True, text=True).stdout
+        host = next(line.removeprefix('host: ') for line in report.splitlines()
+                    if line.startswith('host: '))
+        target = [host]
+        target_dir = os.path.abspath(os.path.join(target_dir, args.pgo_stage))
+        cargo += ['--offline', '--locked', '--target', host]
+        if args.pgo_stage != 'control':
+            cargo += ['--config', 'profile.release.opt-level=3']
+        flags = []
+        if args.pgo_stage == 'generate':
+            flags += ['-Cprofile-generate']
+            libdir = run([env.get('RUSTC', 'rustc'), '--print', 'target-libdir',
+                          '--target', host], cwd=args.src_root,
+                         capture_output=True, text=True).stdout.strip()
+            runtimes = sorted(Path(libdir).glob('libprofiler_builtins-*.rlib'))
+            if len(runtimes) != 1:
+                parser.error(f'expected one Rust profiler runtime in {libdir}; found {runtimes}')
+            runtime, = runtimes
+            # The manual DSO link does not get rustc's runtime link flags.
+            # Pull in the runtime initializer (even without a reference), but
+            # keep its symbols private to this DSO.
+            profiler_link = ['-Wl,-z,defs', '-Wl,-u,__llvm_profile_runtime',
+                             f'-Wl,--exclude-libs,{runtime.name}', str(runtime)]
+        elif args.pgo_stage == 'use':
+            sys.dont_write_bytecode = True
+            from pgo_support import validate_profile
+
+            try:
+                validate_profile(args.pgo_profile, args.src_root, report)
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+            flags += [f'-Cprofile-use={args.pgo_profile}', '-Cllvm-args=-pgo-warn-missing-function']
+        env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
+        print(f'{args.pgo_stage}: target={host}, target rustflags={flags}', file=sys.stderr)
+    run([*cargo, '--target-dir', target_dir], cwd=args.src_root, env=env)
+    staticlib = os.path.join(target_dir, *target, 'release', 'librepo.a')
 
     # 2. System library link flags for glib.
     glib_libs = run([args.pkg_config, "--libs", "glib-2.0", "gio-2.0"],
@@ -69,12 +122,14 @@ def main():
     run([
         args.cc, "-shared", "-fPIC", "-o", unstripped,
         "-Wl,-soname,librepo.so.0",
+
         # size: drop unreferenced sections, DT_NEEDED only what is used,
         # single code segment (less page padding)
         "-Wl,--gc-sections", "-Wl,--as-needed", "-Wl,-z,noseparate-code",
         # whole-archive forces the variadic C shim entry points into
         # the export table
         "-Wl,--whole-archive", staticlib, "-Wl,--no-whole-archive",
+        *profiler_link,
         "-L/usr/lib64",
         *glib_libs,
         "-Wl,-l:libcurl.so.4",

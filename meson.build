@@ -30,6 +30,24 @@ pkgcfg = find_program('pkg-config')
 objcopy = find_program('objcopy')
 strip = find_program('strip')
 
+pgo_stage = get_option('pgo_stage')
+pgo_args = []
+if pgo_stage != 'off'
+  if meson.is_cross_build()
+    error('The PGO experiment requires a native build')
+  endif
+  pgo_args = ['--pgo-stage', pgo_stage]
+endif
+pgo_profile = get_option('pgo_profile')
+if pgo_profile != ''
+  if pgo_stage != 'use'
+    error('pgo_profile requires pgo_stage=use')
+  endif
+  pgo_args += ['--pgo-profile', pgo_profile]
+elif pgo_stage == 'use'
+  error('pgo_stage=use requires pgo_profile; see build-aux/run-pgo.py --help')
+endif
+
 librepo = custom_target(
   'librepo',
   output: ['librepo.so.0', 'librepo.so.0.debug'],
@@ -44,6 +62,7 @@ librepo = custom_target(
     '--strip', strip.full_path(),
     '--so', '@OUTPUT0@',
     '--debug', '@OUTPUT1@',
+    pgo_args,
   ],
   console: true,
   build_by_default: true,

@@ -7,3 +7,7 @@
 
 option('docs', type: 'feature', value: 'auto',
   description: 'Build the API documentation with Doxygen')
+option('pgo_stage', type: 'combo', choices: ['off', 'control', 'throughput', 'generate', 'use'],
+  value: 'off', description: 'Internal to build-aux/run-pgo.py; leave off for ordinary builds')
+option('pgo_profile', type: 'string', value: '',
+  description: 'Internal to build-aux/run-pgo.py; absolute merged profile path for use stage')
