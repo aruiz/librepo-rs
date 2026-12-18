@@ -8,6 +8,7 @@
 //! Yum repository download/localize flow.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, RawFd};
 use std::rc::Rc;
@@ -596,9 +597,152 @@ pub enum RecordCount {
     Completed(usize),
 }
 
-/// Implements `lr_handle_perform`.
+/// Implements `lr_handle_perform`: the record batch of one repository, with
+/// per-repository progress aggregation.
 pub fn perform(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResult<()> {
-    perform_impl(handle_rc, result, None)
+    match prepare_perform(handle_rc, result)? {
+        PerformStage::Done => Ok(()),
+        PerformStage::Local => use_local(handle_rc, result),
+        PerformStage::Remote => {
+            let records = prepare_remote_records(handle_rc, result, false)?;
+            download_repo_metadata(records, result)
+        }
+    }
+}
+
+/// One prepared repository of a batched metadata download.  Opaque:
+/// built by `prepare_metadata()`, consumed by
+/// `download_prepared_metadata()`.
+pub struct PreparedMetadata {
+    result: ResultObj,
+    plan: RecordPlan,
+    counts: Rc<dyn Fn(RecordCount)>,
+}
+
+/// Outcome of preparing one metadata target.
+pub enum MetadataOutcome {
+    /// Fully handled during preparation (fetchmirrors-only or a local
+    /// repository).  Carries the finished result.
+    Handled(ResultObj),
+    /// Prepared for the batched record transfer.
+    Prepared(PreparedMetadata),
+}
+
+/// Prepare one metadata target: discovery, repomd, record planning and
+/// the per-repository progress/count wrapping.  Does not transfer.
+pub fn prepare_metadata(
+    handle_rc: &Rc<RefCell<Handle>>,
+    mut result: ResultObj,
+    counts: Rc<dyn Fn(RecordCount)>,
+) -> LrResult<MetadataOutcome> {
+    match prepare_perform(handle_rc, &mut result)? {
+        PerformStage::Done => Ok(MetadataOutcome::Handled(result)),
+        PerformStage::Local => {
+            use_local(handle_rc, &mut result)?;
+            let located = result.repo.as_ref().map(|r| r.paths.len()).unwrap_or(0);
+            counts(RecordCount::Planned(located));
+            counts(RecordCount::Completed(located));
+            Ok(MetadataOutcome::Handled(result))
+        }
+        PerformStage::Remote => {
+            let mut plan = prepare_remote_records(handle_rc, &mut result, true)?;
+            wrap_planned_records(&mut plan, &counts);
+            Ok(MetadataOutcome::Prepared(PreparedMetadata {
+                result,
+                plan,
+                counts,
+            }))
+        }
+    }
+}
+
+/// Wrap every planned record with the per-repository aggregation and
+/// the completion counters (`download_repo_metadata`'s metadata-path
+/// block, applied at planning time so the records can be batched).
+fn wrap_planned_records(plan: &mut RecordPlan, counts: &Rc<dyn Fn(RecordCount)>) {
+    counts(RecordCount::Planned(plan.targets.len()));
+    let progress = Rc::new(Cell::new((0.0, 0.0)));
+    let completed = Rc::new(Cell::new(0));
+    for target in plan.targets.iter_mut() {
+        aggregate_record_progress(&mut target.spec, Rc::clone(&progress));
+        let (counts, completed) = (Rc::clone(counts), Rc::clone(&completed));
+        target.spec.endcb = Some(Box::new(move |_, _| {
+            completed.set(completed.get() + 1);
+            counts(RecordCount::Completed(completed.get()));
+            CbReturn::Ok
+        }));
+        target.rcode = LrRc::Unfinished;
+    }
+}
+
+/// Download the records of several prepared repositories in one transfer
+/// batch, for `lr_download_metadata()`: per-repository progress aggregation
+/// and completion counting stay per repository, but all records share one
+/// curl-multi run.
+///
+/// repos are not starved behind large ones.  A batch-level error (interrupt
+/// class) is reported to every repository.
+///
+/// Returns one `(result, outcome)` pair per repository, in order.
+pub fn download_prepared_metadata(
+    repos: Vec<PreparedMetadata>,
+) -> Vec<(ResultObj, LrResult<()>)> {
+    let n = repos.len();
+    let mut states: Vec<(ResultObj, Rc<dyn Fn(RecordCount)>)> = Vec::with_capacity(n);
+    let mut pending: VecDeque<_> = VecDeque::new();
+    for (index, repo) in repos.into_iter().enumerate() {
+        let PreparedMetadata { result, plan, counts } = repo;
+        states.push((result, counts));
+        let mut records = plan.targets.into_iter().zip(plan.paths).peekable();
+        if records.peek().is_some() {
+            pending.push_back((index, records));
+        }
+    }
+
+    let mut targets = Vec::new();
+    let mut owners = Vec::new();
+    while let Some((index, mut records)) = pending.pop_front() {
+        let (target, path) = records.next().unwrap();
+        targets.push(target);
+        owners.push((index, path));
+        if records.peek().is_some() {
+            pending.push_back((index, records));
+        }
+    }
+
+    let batch = download_records(&mut targets);
+
+    let mut out = Vec::with_capacity(n);
+    for (index, (result, counts)) in states.iter_mut().enumerate() {
+        let own: Vec<usize> = owners
+            .iter()
+            .enumerate()
+            .filter(|(_, (i, _))| *i == index)
+            .map(|(t, _)| t)
+            .collect();
+        let run = match &batch {
+            Err(e) => {
+                // The batch failed; every repository sees the error.  Count
+                // the records that did finish.
+                let finished = own
+                    .iter()
+                    .filter(|t| targets[**t].rcode != LrRc::Unfinished)
+                    .count();
+                counts(RecordCount::Completed(finished));
+                Err(e.clone())
+            }
+            Ok(()) => {
+                let mut errors = Vec::new();
+                for t in &own {
+                    let (_, path) = &owners[*t];
+                    apply_record(&targets[*t], path, result, &mut errors);
+                }
+                record_errors(errors)
+            }
+        };
+        out.push((std::mem::take(result), run));
+    }
+    out
 }
 
 /// Sequential metadata-target path, with per-repository record progress and counts.
@@ -607,28 +751,20 @@ pub fn perform_metadata(
     result: &mut ResultObj,
     counts: Rc<dyn Fn(RecordCount)>,
 ) -> LrResult<()> {
-    perform_impl(handle_rc, result, Some(counts))
-}
-
-fn perform_impl(
-    handle_rc: &Rc<RefCell<Handle>>,
-    result: &mut ResultObj,
-    counts: Option<Rc<dyn Fn(RecordCount)>>,
-) -> LrResult<()> {
-    match prepare_perform(handle_rc, result)? {
-        PerformStage::Done => Ok(()),
-        PerformStage::Local => {
-            use_local(handle_rc, result)?;
-            if let Some(counts) = counts {
-                let located = result.repo.as_ref().unwrap().paths.len();
-                counts(RecordCount::Planned(located));
-                counts(RecordCount::Completed(located));
-            }
+    // The batched path with a single repository: prepare, then one
+    // transfer set.  Used by the sequential fallback of
+    // lr_download_metadata() and by the core tests.
+    let taken = std::mem::take(result);
+    match prepare_metadata(handle_rc, taken, counts)? {
+        MetadataOutcome::Handled(returned) => {
+            *result = returned;
             Ok(())
         }
-        PerformStage::Remote => {
-            let records = prepare_remote_records(handle_rc, result, counts.is_some())?;
-            download_repo_metadata(records, result, counts)
+        MetadataOutcome::Prepared(prepared) => {
+            let (returned, run) =
+                download_prepared_metadata(vec![prepared]).remove(0);
+            *result = returned;
+            run
         }
     }
 }
@@ -1182,52 +1318,19 @@ fn plan_records(
     Ok(plan)
 }
 
-/// Download the planned records and collect their errors.
-fn download_repo_metadata(
-    plan: RecordPlan,
-    result: &mut ResultObj,
-    counts: Option<Rc<dyn Fn(RecordCount)>>,
-) -> LrResult<()> {
+/// The record batch of one `lr_handle_perform()`.
+fn download_repo_metadata(plan: RecordPlan, result: &mut ResultObj) -> LrResult<()> {
     let RecordPlan { mut targets, paths } = plan;
-    if counts.is_none() {
-        // The user callback receives per-repository sums, not interleaved
-        // per-file values.
-        let sum = Rc::new(Cell::new((0.0, 0.0)));
-        for target in &mut targets {
-            wrap_multi_progress(&mut target.spec, Rc::clone(&sum));
-        }
-    }
-    if let Some(counts) = &counts {
-        counts(RecordCount::Planned(targets.len()));
-        let progress = Rc::new(Cell::new((0.0, 0.0)));
-        let completed = Rc::new(Cell::new(0));
-        for target in &mut targets {
-            aggregate_record_progress(&mut target.spec, Rc::clone(&progress));
-            let (counts, completed) = (Rc::clone(counts), Rc::clone(&completed));
-            target.spec.endcb = Some(Box::new(move |_, _| {
-                completed.set(completed.get() + 1);
-                counts(RecordCount::Completed(completed.get()));
-                CbReturn::Ok
-            }));
-            target.rcode = LrRc::Unfinished;
-        }
+    // The user callback receives per-repository sums, not interleaved
+    // per-file values.
+    let sum = Rc::new(Cell::new((0.0, 0.0)));
+    for target in &mut targets {
+        wrap_multi_progress(&mut target.spec, Rc::clone(&sum));
     }
     if targets.is_empty() {
         return Ok(());
     }
-    if let Err(e) = download_records(&mut targets) {
-        // The transfer engine also calls its internal end callback on teardown.
-        // Those cancelled transfers are not record completions.
-        if let Some(counts) = counts {
-            counts(RecordCount::Completed(
-                targets
-                    .iter()
-                    .filter(|t| t.rcode != LrRc::Unfinished)
-                    .count(),
-            ));
-        }
-        return Err(e);
-    }
+    download_records(&mut targets)?;
     let mut errors = Vec::new();
     for (target, path) in targets.iter().zip(&paths) {
         apply_record(target, path, result, &mut errors);
@@ -1514,7 +1617,6 @@ mod tests {
                     let run = download_repo_metadata(
                         std::mem::take(&mut repo.plan),
                         &mut repo.result,
-                        None,
                     );
                     repo_failure(repo, run)?;
                 }

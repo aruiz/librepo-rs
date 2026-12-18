@@ -13,9 +13,8 @@ use std::ffi::{c_char, c_int, c_void};
 use std::rc::Rc;
 
 use librepo_core::checksum::ChecksumType;
-use librepo_core::rcodes::LrError;
 use librepo_core::downloader::{CbReturn, Target as CoreTarget, TargetSpec, TransferStatus};
-use librepo_core::rcodes::LrRc;
+use librepo_core::rcodes::{LrError, LrResult, LrRc};
 
 use crate::error::{chunk_insert, chunk_insert_opt, cstr, cstr_opt, guard, guard_bool};
 use crate::glib_ffi::{self, GError, GSList};
@@ -1311,96 +1310,278 @@ pub unsafe extern "C" fn lr_metadatatarget_free(target: *mut LrMetadataTarget) {
     }
 }
 
+/// Publish one metadata target's outcome: error-list population, error
+/// code mapping and the terminal end callback.  Returns an error only
+/// for conditions that abort the whole `lr_download_metadata()` call
+/// (interrupt class, a progress `LR_CB_ERROR`, or an `LR_CB_ERROR`
+/// from the end callback).
+unsafe fn finish_metadata_target(
+    mt: *mut LrMetadataTarget,
+    update: bool,
+    progress_error: bool,
+    result: ResultObj,
+    run: LrResult<()>,
+) -> Result<(), LrError> {
+    unsafe {
+        let end = (*mt).endcb;
+        let data = (*mt).cbdata;
+        let (status, message) = match run {
+            Ok(()) => {
+                if update {
+                    publish_metadata_update(
+                        (*mt).repo,
+                        &result.repo.as_ref().unwrap().paths,
+                    );
+                } else {
+                    publish_metadata_views(mt, &result);
+                }
+                (0, c"Successfully downloaded".as_ptr()) // LR_TRANSFER_SUCCESSFUL
+            }
+            Err(mut e) => {
+                let message = glib_ffi::strdup_rust(&e.msg);
+                (*mt).err = g_list_append((*mt).err, message.cast());
+                if progress_error && matches!(e.code, LrRc::Curl | LrRc::CbInterrupted) {
+                    // A progress LR_CB_ERROR aborts the batch, but the
+                    // public downloader reports the curl callback error.
+                    e.code = LrRc::Curl;
+                    return Err(e);
+                }
+                if matches!(
+                    e.code,
+                    LrRc::Interrupted | LrRc::CbInterrupted | LrRc::CurlM
+                ) {
+                    return Err(e);
+                }
+                (2, message.cast_const()) // LR_TRANSFER_ERROR (public C enum)
+            }
+        };
+        if let Some(end) = end {
+            if end(data, status, message) == CbReturn::Error as c_int {
+                return Err(LrError::new(
+                    LrRc::CbInterrupted,
+                    "Interrupted by LR_CB_ERROR from end callback",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The legacy sequential per-repository path: prepare, transfer and
+/// finish one target before the next one is touched.
+unsafe fn sequential_metadata_target(
+    mt: *mut LrMetadataTarget,
+    state: &Rc<RefCell<Handle>>,
+) -> Result<(), LrError> {
+    unsafe {
+        (*mt).repomd_records_to_download = 0;
+        (*mt).repomd_records_downloaded = 0;
+        let end = (*mt).endcb;
+        let update = state.borrow().update;
+        let mut result = ResultObj::default();
+        let (run, progress_error) = {
+            // Restore before the terminal callback: it may inspect or
+            // configure the same handle for a follow-up call.
+            let callbacks = MetadataHandleOverride::install(state, mt);
+            let run = (|| {
+                if update {
+                    result = metadata_update_seed(mt, &state.borrow())?;
+                }
+                let counts = Rc::new(move |count| match count {
+                    RecordCount::Planned(n) => {
+                        (*mt).repomd_records_to_download =
+                            c_int::try_from(n).unwrap_or(c_int::MAX);
+                    }
+                    // The public completion count follows the end-callback
+                    // path; a legacy target without endcb only gets planned.
+                    RecordCount::Completed(n) if end.is_some() => {
+                        (*mt).repomd_records_downloaded =
+                            c_int::try_from(n).unwrap_or(c_int::MAX);
+                    }
+                    RecordCount::Completed(_) => {}
+                });
+                librepo_core::yum::perform_metadata(state, &mut result, counts)
+            })();
+            (run, callbacks.progress_error.get())
+        };
+        // No Rust borrows of the target or handle may span the callback.
+        finish_metadata_target(mt, update, progress_error, result, run)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_metadata(
     targets: *mut GSList,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    // Repositories run sequentially; only records of the current target use
-    // the existing per-repo transfer engine.
+    // Repositories are prepared in order (discovery, repomd, record
+    // planning), then the record transfers of all eligible repositories run
+    // in one batch.  Sets that cannot join the batch (any
+    // update/local/offline repository, shared handles or overlapping
+    // destdirs) keep the sequential interleaved behavior.
     let domain = downloader_domain();
     guard_bool(err, domain, || {
         let mtargets: Vec<*mut LrMetadataTarget> = glib_ffi::gslist_collect(targets);
-        for mt in mtargets {
-            unsafe {
-                if mt.is_null() || (*mt).handle.is_null() {
-                    continue;
+
+        // Gate evaluatable before any repository is touched: every
+        // repository is a fresh remote one, and handles and destdirs
+        // are pairwise distinct.
+        fn fresh_remote(h: &Handle) -> bool {
+            !(h.update || h.local || h.offline || h.fetchmirrors || h.fastestmirror)
+        }
+        fn distinct(state: &Rc<RefCell<Handle>>, other: &Rc<RefCell<Handle>>) -> bool {
+            if Rc::ptr_eq(state, other) {
+                return false;
+            }
+            // A handle without an explicit destdir gets a fresh mkdtemp
+            // during preparation; explicit destdirs must not overlap.
+            let (a, b) = (
+                state.borrow().destdir.clone(),
+                other.borrow().destdir.clone(),
+            );
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    let (ca, cb) = (
+                        std::fs::canonicalize(&a).unwrap_or_else(|_| a.clone().into()),
+                        std::fs::canonicalize(&b).unwrap_or_else(|_| b.clone().into()),
+                    );
+                    !(ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca))
                 }
-                let Some(state) = core_handle_rc_of((*mt).handle) else {
-                    continue;
-                };
+                _ => true,
+            }
+        }
+        let states: Vec<Option<Rc<RefCell<Handle>>>> = mtargets
+            .iter()
+            .map(|mt| unsafe {
+                if mt.is_null() || (**mt).handle.is_null() {
+                    None
+                } else {
+                    core_handle_rc_of((**mt).handle)
+                }
+            })
+            .collect();
+        let share = mtargets.len() >= 2
+            && states.iter().all(|s| {
+                s.as_ref()
+                    .map(|h| fresh_remote(&h.borrow()))
+                    .unwrap_or(false)
+            })
+            && states.iter().enumerate().all(|(i, a)| {
+                states.iter().take(i).all(|b| match (a, b) {
+                    (Some(a), Some(b)) => distinct(a, b),
+                    _ => false,
+                })
+            });
+
+        // Valid (target, handle) pairs, in caller order.
+        let valid: Vec<(*mut LrMetadataTarget, Rc<RefCell<Handle>>)> = mtargets
+            .iter()
+            .zip(&states)
+            .filter_map(|(mt, s)| s.as_ref().map(|s| (*mt, s.clone())))
+            .collect();
+
+        if !share {
+            // ---------------- sequential path (legacy interleaving)
+            for (mt, state) in &valid {
+                unsafe { sequential_metadata_target(*mt, state) }?;
+            }
+            return Ok(());
+        }
+
+        // ---------------- batched path
+        // Phase 1: prepare every repository.  The handle override is
+        // installed for the preparation phase only: the record targets bake
+        // the metadata-target callbacks at planning time, so the batch
+        // needs no override held across repositories.
+        enum Repo {
+            /// Fully handled during preparation (fetchmirrors-only);
+            /// nothing left to transfer or publish.
+            Handled,
+            /// Prepared records awaiting the batch.
+            Prepared(librepo_core::yum::PreparedMetadata),
+            /// Prepared records taken by the batch.
+            Taken,
+        }
+        let mut repos: Vec<Repo> = Vec::with_capacity(valid.len());
+        for (mt, state) in &valid {
+            let (mt, state) = (*mt, state);
+            unsafe {
                 (*mt).repomd_records_to_download = 0;
                 (*mt).repomd_records_downloaded = 0;
                 let end = (*mt).endcb;
-                let data = (*mt).cbdata;
-                let mut result = ResultObj::default();
-                let update = state.borrow().update;
-                let (run, progress_error) = {
-                    // Restore before the terminal callback: it may inspect or
-                    // configure the same handle for a follow-up call.
+                let counts = Rc::new(move |count| match count {
+                    RecordCount::Planned(n) => {
+                        (*mt).repomd_records_to_download =
+                            c_int::try_from(n).unwrap_or(c_int::MAX);
+                    }
+                    // The public completion count follows the end-callback
+                    // path; a legacy target without endcb only gets planned.
+                    RecordCount::Completed(n) if end.is_some() => {
+                        (*mt).repomd_records_downloaded =
+                            c_int::try_from(n).unwrap_or(c_int::MAX);
+                    }
+                    RecordCount::Completed(_) => {}
+                });
+                let (outcome, progress_error) = {
                     let callbacks = MetadataHandleOverride::install(&state, mt);
-                    let run = (|| {
-                        if update {
-                            result = metadata_update_seed(mt, &state.borrow())?;
-                        }
-                        let counts = Rc::new(move |count| match count {
-                            RecordCount::Planned(n) => {
-                                (*mt).repomd_records_to_download =
-                                    c_int::try_from(n).unwrap_or(c_int::MAX);
-                            }
-                            // The public completion count follows the end-callback
-                            // path; a legacy target without endcb only gets planned.
-                            RecordCount::Completed(n) if end.is_some() => {
-                                (*mt).repomd_records_downloaded =
-                                    c_int::try_from(n).unwrap_or(c_int::MAX);
-                            }
-                            RecordCount::Completed(_) => {}
-                        });
-                        librepo_core::yum::perform_metadata(&state, &mut result, counts)
-                    })();
-                    (run, callbacks.progress_error.get())
+                    let outcome = librepo_core::yum::prepare_metadata(
+                        &state,
+                        ResultObj::default(),
+                        counts,
+                    );
+                    (outcome, callbacks.progress_error.get())
                 };
-                // No Rust borrows of the target or handle may span the callback.
-                let (status, message) = match run {
-                    Ok(()) => {
-                        if update {
-                            publish_metadata_update(
-                                (*mt).repo,
-                                &result.repo.as_ref().unwrap().paths,
-                            );
-                        } else {
-                            publish_metadata_views(mt, &result);
-                        }
-                        (0, c"Successfully downloaded".as_ptr()) // LR_TRANSFER_SUCCESSFUL
+                match outcome {
+                    Ok(librepo_core::yum::MetadataOutcome::Handled(result)) => {
+                        finish_metadata_target(mt, false, progress_error, result, Ok(()))?;
+                        repos.push(Repo::Handled);
                     }
-                    Err(mut e) => {
-                        let message = glib_ffi::strdup_rust(&e.msg);
-                        (*mt).err = g_list_append((*mt).err, message.cast());
-                        if progress_error && matches!(e.code, LrRc::Curl | LrRc::CbInterrupted) {
-                            // A progress LR_CB_ERROR aborts the batch, but the
-                            // public downloader reports the curl callback error.
-                            e.code = LrRc::Curl;
-                            return Err(e);
-                        }
-                        if matches!(
-                            e.code,
-                            LrRc::Interrupted | LrRc::CbInterrupted | LrRc::CurlM
-                        ) {
-                            return Err(e);
-                        }
-                        (2, message.cast_const()) // LR_TRANSFER_ERROR (public C enum)
+                    Ok(librepo_core::yum::MetadataOutcome::Prepared(p)) => {
+                        repos.push(Repo::Prepared(p));
                     }
-                };
-                if let Some(end) = end {
-                    if end(data, status, message) == CbReturn::Error as c_int {
-                        return Err(LrError::new(
-                            LrRc::CbInterrupted,
-                            "Interrupted by LR_CB_ERROR from end callback",
-                        ));
+                    Err(e) => {
+                        // Prepare failure: same mapping as the sequential
+                        // path; interrupt-class errors abort the call.
+                        finish_metadata_target(
+                            mt,
+                            false,
+                            progress_error,
+                            ResultObj::default(),
+                            Err(e),
+                        )?;
+                        repos.push(Repo::Handled);
                     }
                 }
             }
         }
+
+        // Phase 2: one transfer batch for all prepared repositories.
+        let prepared: Vec<librepo_core::yum::PreparedMetadata> = repos
+            .iter_mut()
+            .filter_map(|r| {
+                if matches!(r, Repo::Prepared(_)) {
+                    match std::mem::replace(r, Repo::Taken) {
+                        Repo::Prepared(p) => Some(p),
+                        _ => unreachable!("checked Prepared above"),
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut results = librepo_core::yum::download_prepared_metadata(prepared).into_iter();
+
+        // Phase 3: finish in order (publish, error mapping, endcb).
+        for ((mt, _), repo) in valid.iter().zip(&repos) {
+            let mt = *mt;
+            if matches!(repo, Repo::Handled) {
+                continue;
+            }
+            // Only Taken repos remain; each consumes one batch result.
+            let (result, run) = results.next().unwrap();
+            unsafe { finish_metadata_target(mt, false, false, result, run) }?;
+        }
+        debug_assert!(results.next().is_none());
         Ok(())
     })
 }
