@@ -18,7 +18,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::rc::Rc;
 
-use crate::checksum::{checksum_fd_compare_digest, ChecksumCtx, ChecksumType};
+use crate::checksum::{clear_file_cache, compare_file_digest, ChecksumCtx, ChecksumType};
 use crate::rcodes::{LrError, LrResult, LrRc};
 use crate::curl::*;
 pub use crate::handle::CbReturn;
@@ -1053,7 +1053,7 @@ impl<'t, 'a> Batch<'t, 'a> {
 
         // Give the progress callback back to the target
         self.targets[idx].spec.progresscb = ts.progresscb.take();
-        let mut chk_ctx = ts.chk_ctx.take();
+        let chk_ctx = ts.chk_ctx.take();
         let mut file = ts.file.take();
         let raw_fd = file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
@@ -1109,10 +1109,8 @@ impl<'t, 'a> Batch<'t, 'a> {
             // ------- Success path -------
             if let Some(f) = &mut file {
                 let _ = f.flush();
-            }
-            if raw_fd >= 0 {
                 remove_librepo_xattr(raw_fd);
-                crate::checksum::clear_cache(unsafe { std::fs::File::from_raw_fd(libc::dup(raw_fd)) });
+                clear_file_cache(f);
             }
             // preservetime (CURLINFO_FILETIME fetched above)
             if self.handles.get(&handle_id).map(|h| h.preservetime).unwrap_or(false) {
@@ -1135,7 +1133,7 @@ impl<'t, 'a> Batch<'t, 'a> {
                 }
             }
 
-            match self.verify_checksums(idx, &mut file, &mut chk_ctx) {
+            match self.verify_checksums(idx, file.as_ref(), chk_ctx) {
                 Ok(()) => {
                     self.targets[idx].phase = Phase::Finished;
                     let cb_rc = self.call_endcb(idx, TransferStatus::Successful, None);
@@ -1348,8 +1346,8 @@ impl<'t, 'a> Batch<'t, 'a> {
     fn verify_checksums(
         &self,
         idx: usize,
-        file: &mut Option<std::fs::File>,
-        chk_ctx: &mut Option<ChecksumCtx>,
+        file: Option<&std::fs::File>,
+        mut chk_ctx: Option<ChecksumCtx>,
     ) -> LrResult<()> {
         let checksums = &self.targets[idx].spec.checksums;
         if checksums.is_empty() {
@@ -1365,15 +1363,12 @@ impl<'t, 'a> Batch<'t, 'a> {
                 continue;
             }
             let digest = chk_ctx.take().map(|ctx| ctx.final_hex());
-            let fd = match file {
-                Some(f) => f.try_clone().map_err(|e| {
-                    LrError::new(LrRc::Io, format!("cannot dup fd: {}", e))
-                })?,
-                None => return Ok(()),
+            let Some(file) = file else {
+                return Ok(());
             };
-            let (matches, calculated) = checksum_fd_compare_digest(
+            let (matches, calculated) = compare_file_digest(
                 *ctype,
-                fd,
+                file,
                 expected,
                 digest.as_deref(),
                 self.persist_checksum_cache,
@@ -1484,7 +1479,7 @@ fn streaming_checksum(
     let mut ctx = ChecksumCtx::new(*kind).ok()?;
     if write_offset > 0 {
         // If the prefix cannot be hashed, fall back to whole-file verification.
-        ctx.update_fd(file.try_clone().ok()?, write_offset).ok()?;
+        ctx.update_file(file, write_offset).ok()?;
     }
     Some(ctx)
 }
@@ -1745,6 +1740,69 @@ mod tests {
             ctx.final_hex(),
             "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589"
         );
+    }
+
+    #[test]
+    fn checksum_failure_retries_before_success_publishes_cache_on_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = Handle::new().unwrap();
+        handle.adaptivemirrorsorting = 0;
+        for (name, data) in [("bad", b"dcba"), ("good", b"abcd")] {
+            let mirror = dir.path().join(name);
+            std::fs::create_dir(&mirror).unwrap();
+            std::fs::write(mirror.join("file"), data).unwrap();
+            handle.internal_mirrorlist.push(InternalMirror {
+                url: format!("file://{}", mirror.display()),
+                preference: 0,
+                protocol: Protocol::File,
+            });
+        }
+        let dst = dir.path().join("output");
+        let checks = RefCell::new(Vec::new());
+        let owner = std::thread::current().id();
+        let sha256 = "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589";
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: "file".into(),
+                fn_: Some(dst.to_str().unwrap().into()),
+                checksums: vec![
+                    (ChecksumType::Md5, "not-a-match".into()),
+                    (ChecksumType::Sha256, sha256.into()),
+                    (ChecksumType::Sha1, "not-checked-on-success".into()),
+                ],
+                mirrorfailurecb: Some(Box::new(|err, url| {
+                    assert_eq!(std::thread::current().id(), owner);
+                    assert!(err.contains("checksum doesn't match"));
+                    assert!(url.ends_with("/bad/file"));
+                    assert!(!has_cache_attr(&dst, crate::checksum::XATTR_CHKSUM_MTIME));
+                    checks.borrow_mut().push("retry");
+                    CbReturn::Ok
+                })),
+                endcb: Some(Box::new(|status, msg| {
+                    assert_eq!(std::thread::current().id(), owner);
+                    assert_eq!(status, TransferStatus::Successful);
+                    assert_eq!(msg, None);
+                    assert!(has_cache_attr(&dst, crate::checksum::XATTR_CHKSUM_MTIME));
+                    assert!(has_cache_attr(&dst, "user.librepo.checksum.sha256"));
+                    assert!(!has_cache_attr(&dst, "user.librepo.checksum.md5"));
+                    assert!(!has_cache_attr(&dst, "user.librepo.checksum.sha1"));
+                    assert_eq!(std::fs::read(&dst).unwrap(), b"abcd");
+                    checks.borrow_mut().push("end");
+                    CbReturn::Ok
+                })),
+                ..Default::default()
+            },
+            Some(Rc::new(RefCell::new(handle))),
+        )];
+        download(&mut targets, true, true).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_eq!(*checks.borrow(), ["retry", "end"]);
+    }
+
+    fn has_cache_attr(path: &std::path::Path, key: &str) -> bool {
+        let file = std::fs::File::open(path).unwrap();
+        let key = crate::checksum::c_str(key);
+        (unsafe { libc::fgetxattr(file.as_raw_fd(), key.as_ptr(), std::ptr::null_mut(), 0) }) >= 0
     }
 
     #[test]

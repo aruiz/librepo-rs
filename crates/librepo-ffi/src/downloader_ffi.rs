@@ -758,9 +758,9 @@ pub unsafe extern "C" fn lr_download_packages(
                     {
                         if let Some(cty) = ChecksumType::from_code(p.checksum_type as u32) {
                             if let Ok(file) = std::fs::File::open(&local_path) {
-                                if let Ok((m, _)) =
-                                    librepo_core::checksum::checksum_fd_compare(
-                                        cty, file, &cstr(p.checksum), !transient,
+                                if let Ok(m) =
+                                    librepo_core::checksum::checksum_package_preflight(
+                                        cty, file, &cstr(p.checksum), transient, realsize,
                                     )
                                 {
                                     already = m;
