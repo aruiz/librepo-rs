@@ -2150,7 +2150,7 @@ mod tests {
         fn paired_record_stage_timing() {
             for count in [1, 2, 4, 8] {
                 let mut samples = [Vec::new(), Vec::new()];
-                for pair in 0..11 {
+                for pair in 0..31 {
                     for share in [pair % 2 == 1, pair % 2 == 0] {
                         let server = Server::start();
                         let roots: Vec<_> =
