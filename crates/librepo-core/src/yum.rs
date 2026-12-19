@@ -582,6 +582,26 @@ fn repomd_record_enabled(handle: &Handle, repomd: &RepoMd, record: &RepoMdRecord
     }
 }
 
+/// Repository metadata older than this is treated as frozen (see
+/// `select_zchunk`).  Fedora's release repositories stop changing on
+/// release day; its updates repositories change daily.
+pub const FROZEN_REPOSITORY_AGE: i64 = 30 * 24 * 60 * 60;
+
+/// When the repository metadata was generated, as a Unix time: the newest
+/// of the revision -- createrepo_c writes the generation time there by
+/// default, but it is free-form, so only values that look like a Unix
+/// time count -- and the record timestamps.
+fn repomd_generated_at(repomd: &RepoMd) -> Option<i64> {
+    // Before 2001-09-09: not a generation time.
+    const PLAUSIBLE: i64 = 1_000_000_000;
+    let revision = repomd.revision.as_deref().and_then(|r| r.trim().parse::<i64>().ok());
+    revision
+        .into_iter()
+        .chain(repomd.records.iter().map(|r| r.timestamp))
+        .filter(|&t| t >= PLAUSIBLE)
+        .max()
+}
+
 /// The header a zchunk record announces.
 fn record_zck_header(record: &RepoMdRecord) -> Option<librepo_zchunk::Expected> {
     let hash = match ChecksumType::from_name(record.header_checksum_type.as_deref()?) {
@@ -593,26 +613,115 @@ fn record_zck_header(record: &RepoMdRecord) -> Option<librepo_zchunk::Expected> 
     librepo_zchunk::Expected::new(hash, digest, record.size_header.max(0) as u64).ok()
 }
 
-/// With a cache directory, ask for `X_zck` instead of every listed `X` the
-/// repository offers in zchunk form, and mark the repository as using
-/// zchunk.  Without one, zchunk stays off.
-fn select_zchunk(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) {
+/// Where `select_zchunk` runs.
+enum ZckSelection<'a> {
+    /// Loading the local repository at this path.
+    Local(&'a str),
+    /// Downloading (or updating) the repository.
+    Remote,
+}
+
+/// Choose per listed record between its plain and its zchunk form.
+///
+/// A `.zck` is bigger than the plain file
+/// (Fedora 45: 5.7 vs 4.4 MB for updates primary, 37 vs 16 MB for the
+/// release primary) and pays off only when a later refresh fetches just
+/// the chunks that changed, so a record stays plain when downloaded:
+///
+/// - with checksum checks off: the header could not be verified, so the
+///   `.zck` would be fetched whole;
+/// - from a frozen repository, whose metadata is older than
+///   `FROZEN_REPOSITORY_AGE` and so will not be refreshed -- unless an
+///   identical `.zck` is already in the cache directory, which is free.
+///
+/// Updates keep the form already located, and local loads take whichever
+/// form is on disk, so they follow what the download chose.
+fn select_zchunk(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+    selection: ZckSelection<'_>,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    select_zchunk_at(handle_rc, result, selection, now);
+}
+
+fn select_zchunk_at(
+    handle_rc: &Rc<RefCell<Handle>>,
+    result: &mut ResultObj,
+    selection: ZckSelection<'_>,
+    now: i64,
+) {
     let mut h = handle_rc.borrow_mut();
-    let use_zchunk = h.cachedir.is_some();
-    if let Some(repo) = result.repo.as_mut() {
-        repo.use_zchunk = use_zchunk;
-    }
-    if !use_zchunk {
+    let Some(cachedir) = h.cachedir.clone() else {
+        if let Some(repo) = result.repo.as_mut() {
+            repo.use_zchunk = false;
+        }
         return;
+    };
+    let checksum_enabled = h.checks & LR_CHECK_CHECKSUM != 0;
+    let update = h.update;
+    let ResultObj { repo, repomd, .. } = result;
+    if let Some(repo) = repo.as_mut() {
+        repo.use_zchunk = true;
     }
-    let (Some(repomd), Some(dlist)) = (result.repomd.as_ref(), h.yumdlist.as_mut()) else {
+    let (Some(repomd), Some(dlist)) = (repomd.as_ref(), h.yumdlist.as_mut()) else {
         return;
+    };
+    let frozen = repomd_generated_at(repomd).is_some_and(|t| now - t > FROZEN_REPOSITORY_AGE);
+    let mut sources: Option<librepo_zchunk::SourceIndex> = None;
+    let mut prefer_zchunk = |plain: &RepoMdRecord, zck: &RepoMdRecord| -> bool {
+        match selection {
+            ZckSelection::Local(base) => {
+                let exists = |r: &RepoMdRecord| {
+                    r.location_href.as_deref().is_some_and(|href| {
+                        std::fs::metadata(pathconcat(&[base, href])).is_ok_and(|m| m.is_file())
+                    })
+                };
+                exists(zck) || !exists(plain)
+            }
+            ZckSelection::Remote => {
+                let located = |r: &RepoMdRecord| {
+                    repo.as_ref().is_some_and(|repo| repo.path(&r.type_).is_some())
+                };
+                if update && located(zck) {
+                    return true;
+                }
+                if update && located(plain) {
+                    return false;
+                }
+                if !checksum_enabled {
+                    return false;
+                }
+                if !frozen {
+                    return true;
+                }
+                let Some(expected) = record_zck_header(zck) else {
+                    return false;
+                };
+                let index = sources
+                    .get_or_insert_with(|| librepo_zchunk::SourceIndex::new(&cachedir));
+                // A complete copy only: a leftover partial download would
+                // cost most of the .zck.
+                let complete = |path: std::path::PathBuf| {
+                    zck.size <= 0
+                        || std::fs::metadata(path).is_ok_and(|m| m.len() == zck.size as u64)
+                };
+                index.find_any_identical(&expected).is_some_and(complete)
+            }
+        }
     };
     let listed = dlist.clone();
     for wanted in dlist.iter_mut() {
         let name = format!("{wanted}_zck");
-        // Listed under both names: both forms were asked for.
-        if !listed.contains(&name) && repomd.get_record(&name).is_some() {
+        let Some(zck) = repomd.get_record(&name) else {
+            continue;
+        };
+        if listed.contains(&name) {
+            continue; // both forms were asked for by name
+        }
+        if repomd.get_record(wanted).is_none_or(|plain| prefer_zchunk(plain, zck)) {
             *wanted = name;
         }
     }
@@ -970,7 +1079,7 @@ fn use_local(handle_rc: &Rc<RefCell<Handle>>, result: &mut ResultObj) -> LrResul
     }
 
     // Locate records
-    select_zchunk(handle_rc, result);
+    select_zchunk(handle_rc, result, ZckSelection::Local(&base));
     {
         let h = handle_rc.borrow();
         let repomd = result.repomd.as_ref().unwrap();
@@ -1129,7 +1238,7 @@ fn prepare_remote_records(
     // Updates extend the metadata selected from the existing result, not a
     // possibly different index now on disk or at the origin.
     if update && metadata_target {
-        select_zchunk(handle_rc, result);
+        select_zchunk(handle_rc, result, ZckSelection::Remote);
         return plan_records(handle_rc, result, true);
     }
 
@@ -1276,7 +1385,7 @@ fn prepare_remote_records(
             .or_else(|| h.urls.as_ref().and_then(|u| u.first().cloned()));
     }
 
-    select_zchunk(handle_rc, result);
+    select_zchunk(handle_rc, result, ZckSelection::Remote);
     plan_records(handle_rc, result, false)
 }
 
@@ -2428,10 +2537,23 @@ mod tests {
             build(&chunks, &Options::default())
         }
 
+        fn now() -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        }
+
+        const DAY: i64 = 24 * 60 * 60;
+
         /// repomd.xml publishing `primary` as gzip and as zchunk.
         fn repomd(zck: &Built, zck_href: &str, plain: &[u8]) -> String {
+            repomd_at(zck, zck_href, plain, now())
+        }
+
+        fn repomd_at(zck: &Built, zck_href: &str, plain: &[u8], revision: i64) -> String {
             format!(
-                "<repomd><revision>1</revision>\
+                "<repomd><revision>{revision}</revision>\
                  <data type='primary'><checksum type='sha256'>{plain_sum}</checksum>\
                  <location href='repodata/primary.xml.gz'/><size>{plain_len}</size></data>\
                  <data type='primary_zck'><checksum type='sha256'>{zck_sum}</checksum>\
@@ -2482,19 +2604,216 @@ mod tests {
             let h = Rc::new(RefCell::new(Handle::new().unwrap()));
             let dlist = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
             h.borrow_mut().yumdlist = dlist(&["primary", "other", "group", "updateinfo"]);
-            select_zchunk(&h, &mut result);
+            select_zchunk(&h, &mut result, ZckSelection::Remote);
             assert!(!result.repo.as_ref().unwrap().use_zchunk);
             assert_eq!(h.borrow().yumdlist, dlist(&["primary", "other", "group", "updateinfo"]));
 
+            // No generation time: not known to be frozen.
             h.borrow_mut().cachedir = Some("/nonexistent".into());
-            select_zchunk(&h, &mut result);
+            select_zchunk(&h, &mut result, ZckSelection::Remote);
             assert!(result.repo.as_ref().unwrap().use_zchunk);
             assert_eq!(h.borrow().yumdlist, dlist(&["primary_zck", "other_zck", "group", "updateinfo"]));
 
             // An explicit X_zck keeps X as asked.
             h.borrow_mut().yumdlist = dlist(&["primary", "primary_zck"]);
-            select_zchunk(&h, &mut result);
+            select_zchunk(&h, &mut result, ZckSelection::Remote);
             assert_eq!(h.borrow().yumdlist, dlist(&["primary", "primary_zck"]));
+        }
+
+        #[test]
+        fn generation_time_is_the_newest_unix_time_published() {
+            let md = |revision: &str, stamps: &[i64]| RepoMd {
+                revision: Some(revision.to_string()),
+                records: stamps
+                    .iter()
+                    .map(|&timestamp| RepoMdRecord {
+                        timestamp,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(repomd_generated_at(&md("1797553467", &[1797553000])), Some(1797553467));
+            assert_eq!(repomd_generated_at(&md(" 1797553467\n", &[])), Some(1797553467));
+            // A newer record outweighs the revision.
+            assert_eq!(repomd_generated_at(&md("1700000000", &[1797553000])), Some(1797553000));
+            // Free-form or tiny revisions are not times.
+            assert_eq!(repomd_generated_at(&md("f45-updates", &[1700000000])), Some(1700000000));
+            assert_eq!(repomd_generated_at(&md("42", &[])), None);
+            assert_eq!(repomd_generated_at(&RepoMd::default()), None);
+        }
+
+        /// A result for repomd.xml publishing `primary` both ways, generated
+        /// at `revision`, with a handle downloading it into `cache`.
+        fn selection_fixture(
+            new: &Built,
+            revision: i64,
+            cache: &Path,
+        ) -> (Rc<RefCell<Handle>>, ResultObj) {
+            let href = format!("repodata/{}-primary.xml.zck", new.header_hex());
+            let xml = repomd_at(new, &href, b"plain primary", revision);
+            let repomd = crate::repomd::parse_file(tempfile_with(xml.as_bytes()), None).unwrap();
+            let result = ResultObj {
+                repo: Some(YumRepo::default()),
+                repomd: Some(repomd),
+                ..Default::default()
+            };
+            let h = handle("http://unused", cache, Some(cache));
+            (h, result)
+        }
+
+        fn tempfile_with(data: &[u8]) -> std::fs::File {
+            use std::io::{Seek, Write};
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(data).unwrap();
+            f.rewind().unwrap();
+            f
+        }
+
+        fn chosen(h: &Rc<RefCell<Handle>>) -> String {
+            h.borrow().yumdlist.as_ref().unwrap()[0].clone()
+        }
+
+        #[test]
+        fn frozen_repositories_keep_plain_records_unless_the_cache_has_the_zck() {
+            let new = generation(3);
+            let dir = tempfile::tempdir().unwrap();
+            let now = 1_800_000_000;
+            let select = |revision: i64| {
+                let (h, mut result) = selection_fixture(&new, revision, dir.path());
+                select_zchunk_at(&h, &mut result, ZckSelection::Remote, now);
+                assert!(result.repo.as_ref().unwrap().use_zchunk);
+                chosen(&h)
+            };
+            assert_eq!(select(now - DAY), "primary_zck", "active");
+            assert_eq!(select(now - FROZEN_REPOSITORY_AGE + DAY), "primary_zck");
+            assert_eq!(select(now - FROZEN_REPOSITORY_AGE - DAY), "primary", "frozen");
+            assert_eq!(select(now + 365 * DAY), "primary_zck", "clock skew is not age");
+
+            // A partial copy of the .zck in the cache does not count...
+            let cached = dir.path().join("old-repo/repodata/x-primary.xml.zck");
+            std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+            std::fs::write(&cached, &new.bytes[..new.header_size as usize]).unwrap();
+            assert_eq!(select(now - 400 * DAY), "primary");
+            // ...a complete one is reused for free.
+            std::fs::write(&cached, &new.bytes).unwrap();
+            assert_eq!(select(now - 400 * DAY), "primary_zck");
+        }
+
+        #[test]
+        fn plain_records_without_checksums_and_updates_keep_their_form() {
+            let new = generation(3);
+            let dir = tempfile::tempdir().unwrap();
+            let now = 1_800_000_000;
+
+            // Without checksums the header cannot be verified: the .zck
+            // would be fetched whole.
+            let (h, mut result) = selection_fixture(&new, now, dir.path());
+            h.borrow_mut().checks = 0;
+            select_zchunk_at(&h, &mut result, ZckSelection::Remote, now);
+            assert_eq!(chosen(&h), "primary");
+
+            // An update keeps whatever the result already holds.
+            for located in ["primary", "primary_zck"] {
+                for revision in [now, now - 400 * DAY] {
+                    let (h, mut result) = selection_fixture(&new, revision, dir.path());
+                    h.borrow_mut().update = true;
+                    result.repo.as_mut().unwrap().update_path(located, "/somewhere");
+                    select_zchunk_at(&h, &mut result, ZckSelection::Remote, now);
+                    assert_eq!(chosen(&h), located);
+                }
+            }
+        }
+
+        #[test]
+        fn local_loads_take_the_form_on_disk() {
+            let new = generation(3);
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().to_str().unwrap();
+            let zck_path =
+                dir.path().join(format!("repodata/{}-primary.xml.zck", new.header_hex()));
+            let plain_path = dir.path().join("repodata/primary.xml.gz");
+            std::fs::create_dir_all(dir.path().join("repodata")).unwrap();
+            let select = || {
+                // Active, so a download would pick the .zck.
+                let (h, mut result) = selection_fixture(&new, 1_800_000_000, dir.path());
+                select_zchunk_at(&h, &mut result, ZckSelection::Local(base), 1_800_000_000);
+                chosen(&h)
+            };
+            assert_eq!(select(), "primary_zck", "neither: report the .zck missing");
+            std::fs::write(&plain_path, b"plain primary").unwrap();
+            assert_eq!(select(), "primary");
+            std::fs::write(&zck_path, &new.bytes).unwrap();
+            assert_eq!(select(), "primary_zck");
+            std::fs::remove_file(&plain_path).unwrap();
+            assert_eq!(select(), "primary_zck");
+        }
+
+        #[test]
+        fn frozen_repository_downloads_plain_records_and_loads_them_locally() {
+            let new = generation(3);
+            let plain = b"plain primary".to_vec();
+            let href = format!("repodata/{}-primary.xml.zck", new.header_hex());
+            let server = Server::start();
+            let release_day = now() - 120 * DAY;
+            server.put(
+                "/repo/repodata/repomd.xml",
+                repomd_at(&new, &href, &plain, release_day).as_bytes(),
+            );
+            server.put(&format!("/repo/{href}"), &new.bytes);
+            server.put("/repo/repodata/primary.xml.gz", &plain);
+
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache");
+            let dest = cache.join("repo-1234");
+            std::fs::create_dir_all(&dest).unwrap();
+            let h = handle(&format!("{}/repo", server.url()), &dest, Some(&cache));
+            let mut result = ResultObj::default();
+            perform(&h, &mut result).unwrap();
+            let repo = result.repo.as_ref().unwrap();
+            let plain_path = format!("{}/repodata/primary.xml.gz", dest.display());
+            assert_eq!(repo.path("primary"), Some(&*plain_path));
+            assert!(repo.path("primary_zck").is_none());
+            assert_eq!(h.borrow().yumdlist, Some(vec!["primary".to_string()]));
+            assert!(
+                server.requests().iter().all(|r| !r.path.ends_with(".zck")),
+                "{:?}",
+                server.requests()
+            );
+
+            // dnf's next start: a local load with the cache directory set.
+            let local = Rc::new(RefCell::new(Handle::new().unwrap()));
+            {
+                let mut l = local.borrow_mut();
+                l.urls = Some(vec![dest.to_str().unwrap().to_string()]);
+                l.local = true;
+                l.repotype = crate::handle::repotype::YUMREPO;
+                l.checks |= LR_CHECK_CHECKSUM;
+                l.yumdlist = Some(vec!["primary".into()]);
+                l.cachedir = Some(cache.to_str().unwrap().to_string());
+            }
+            let mut loaded = ResultObj::default();
+            perform(&local, &mut loaded).unwrap();
+            let repo = loaded.repo.as_ref().unwrap();
+            assert!(repo.use_zchunk);
+            assert_eq!(repo.path("primary"), Some(&*plain_path));
+
+            // Once the .zck is cached (say, fetched before the repository
+            // froze), a fresh download reuses it without a transfer.
+            let old = cache.join("old/repodata");
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("primary.xml.zck"), &new.bytes).unwrap();
+            let dest2 = cache.join("repo-5678");
+            std::fs::create_dir_all(&dest2).unwrap();
+            let before = server.requests().len();
+            let h = handle(&format!("{}/repo", server.url()), &dest2, Some(&cache));
+            let mut result = ResultObj::default();
+            perform(&h, &mut result).unwrap();
+            let path = result.repo.as_ref().unwrap().path("primary_zck").unwrap().to_string();
+            assert_eq!(std::fs::read(path).unwrap(), new.bytes);
+            let requests: Vec<_> =
+                server.requests()[before..].iter().map(|r| r.path.clone()).collect();
+            assert_eq!(requests, ["/repo/repodata/repomd.xml"]);
         }
 
         #[test]
@@ -2601,6 +2920,29 @@ mod tests {
             std::fs::write(repo_dir.join(&href), &damaged).unwrap();
             let err = local(true).unwrap_err();
             assert_eq!(err.code, LrRc::Zck, "{}", err.msg);
+        }
+
+        #[test]
+        fn zck_replaces_a_wanted_type_without_a_plain_record() {
+            let record = |t: &str| RepoMdRecord {
+                type_: t.to_string(),
+                ..Default::default()
+            };
+            let mut result = ResultObj {
+                repo: Some(YumRepo::default()),
+                repomd: Some(RepoMd {
+                    records: vec![record("primary_zck"), record("other")],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut h = Handle::new().unwrap();
+            h.cachedir = Some("/nonexistent".into());
+            h.checks = 0; // would prefer a plain record if there was one
+            h.yumdlist = Some(vec!["primary".into(), "other".into()]);
+            let h = Rc::new(RefCell::new(h));
+            select_zchunk(&h, &mut result, ZckSelection::Remote);
+            assert_eq!(h.borrow().yumdlist, Some(vec!["primary_zck".into(), "other".into()]));
         }
 
         #[test]
