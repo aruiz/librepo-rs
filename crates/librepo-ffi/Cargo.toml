@@ -18,7 +18,9 @@ name = "repo"
 # staticlib: for the distribution build, where shim.o and the Rust code
 # are linked into librepo.so.0 with a manual `gcc -shared` command so the
 # variadic C entry points are exported (rustc's cdylib export list would
-# keep them local).
+# keep them local).  Cargo applies LTO only to libraries without an rlib
+# crate type, so that build asks for the staticlib alone
+# (build-aux/meson-dist.py).
 crate-type = ["cdylib", "rlib", "staticlib"]
 
 [build-dependencies]

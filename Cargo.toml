@@ -27,7 +27,12 @@ sha2 = "0.10"
 # - lto/codegen-units: whole-program optimization in a single codegen pass.
 # - opt-level "s": optimize for size; the download/checksum hot paths are
 #   dominated by libcurl and the RustCrypto block loops, which are not
-#   measurably affected.
+#   measurably affected.  The exception is sha2's portable SHA-256 (used
+#   on CPUs without SHA extensions, and always under valgrind, whose JIT
+#   masks the SHA-NI CPUID bit): there opt-level "s" costs ~2.6x more
+#   instructions than OpenSSL's portable code, so sha2 alone is built at
+#   opt-level 3 (verify with
+#   bench/diag/digest-cg.sh).
 # - debug: full DWARF, so the dist build can ship symbols separately
 #   (build-aux/meson-dist.py extracts them into a companion .debug file via
 #   objcopy).  Whatever level is set here, the shipped artifacts stay
@@ -44,3 +49,6 @@ codegen-units = 1
 opt-level = "s"
 debug = 2
 strip = true
+
+[profile.release.package.sha2]
+opt-level = 3

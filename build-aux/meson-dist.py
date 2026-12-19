@@ -10,8 +10,8 @@
 
 Single-step pipeline driven by meson's custom_target:
 
-  1. cargo build -p librepo-ffi (release) into a private target dir;
-     the staticlib already contains the C shim (build.rs compiles it)
+  1. build librepo-ffi's staticlib (release, fat LTO) into a private
+     target dir; it already contains the C shim (build.rs compiles it)
   2. link librepo.so.0 with `gcc -shared --whole-archive` so the six
      variadic C entry points (lr_handle_setopt, ...) are exported --
      rustc's cdylib keeps them local, which is why cargo alone cannot
@@ -66,8 +66,13 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(args.target_dir, exist_ok=True)
 
-    # 1. Rust static library (includes the C shim).
-    cargo = [args.cargo, 'build', '--release', '-p', 'librepo-ffi']
+    # 1. Rust static library (includes the C shim).  Cargo silently skips
+    # LTO for a library that is also an rlib, as librepo-ffi is (for the
+    # tests), and then bundles every crate's separately compiled objects;
+    # cross-crate calls -- including generics shared across crates at
+    # opt-level "s" -- all go through the GOT.  Building the staticlib
+    # crate type alone gets the profile's fat LTO.
+    cargo = [args.cargo, 'rustc', '--release', '-p', 'librepo-ffi', '--crate-type', 'staticlib']
     target_dir = args.target_dir
     env = None
     target = []
@@ -118,10 +123,20 @@ def main():
     glib_libs = run([args.pkg_config, "--libs", "glib-2.0", "gio-2.0"],
                     capture_output=True, text=True).stdout.split()
 
+    # Export the C API only.  The staticlib's Rust symbols have default
+    # visibility; exported, they would fill the dynamic symbol table with
+    # thousands of mangled names and keep --gc-sections from dropping
+    # unreferenced code.  An anonymous version node leaves the exported
+    # symbols unversioned.
+    version_script = so + ".map"
+    with open(version_script, "w") as f:
+        f.write("{\n  global: lr_*;\n  local: *;\n};\n")
+
     unstripped = so + ".unstripped"
     run([
         args.cc, "-shared", "-fPIC", "-o", unstripped,
         "-Wl,-soname,librepo.so.0",
+        f"-Wl,--version-script={version_script}",
 
         # size: drop unreferenced sections, DT_NEEDED only what is used,
         # single code segment (less page padding)
