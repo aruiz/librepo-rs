@@ -28,5 +28,8 @@ pub mod util;
 pub mod xmlparser;
 pub mod yum;
 
+#[cfg(test)]
+mod testhttp;
+
 /// Library version.
 pub const VERSION: &str = "1.22.1";

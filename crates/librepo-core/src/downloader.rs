@@ -888,13 +888,16 @@ impl<'t, 'a> Batch<'t, 'a> {
                 resuming = true;
             }
         } else {
-            // No resume: write from the stream's current position;
-            // original_offset stays -1.
+            // No resume: original_offset keeps its value (-1, or an earlier
+            // resume point past the limit), which still bounds
+            // truncate_transfer_file.
             original_offset = self.targets[idx].original_offset;
         }
 
-        // The resume bookkeeping sentinel (-1) is not a file offset.
-        let write_offset = original_offset.max(0);
+        // Only a resumed transfer starts mid-file.  Past the resume limit,
+        // original_offset may still hold an earlier resume point that a
+        // full download must not be written at.
+        let write_offset = if resuming { original_offset } else { 0 };
         let chk_ctx = file.as_mut().and_then(|f| {
             let ctx = streaming_checksum(&self.targets[idx].spec, f, write_offset);
             // Prefix hashing can move the offset, including on failure.
@@ -1113,6 +1116,7 @@ impl<'t, 'a> Batch<'t, 'a> {
         let handle_id = ts.handle_id;
         let mirror_id = ts.mirror_id;
         let ts_cbrc = ts.cb_return_code;
+        let header_interrupted = ts.header_state == HeaderState::Interrupted;
 
         // Give the progress callback back to the target
         self.targets[idx].spec.progresscb = ts.progresscb.take();
@@ -1282,8 +1286,24 @@ impl<'t, 'a> Batch<'t, 'a> {
                 };
 
             if can_retry {
-                // The file is left untouched on retry.
                 self.targets[idx].phase = Phase::Waiting;
+                if !self.targets[idx].spec.is_zchunk {
+                    let t = &mut self.targets[idx];
+                    if t.spec.resume
+                        && err.code == LrRc::Curl
+                        && !header_interrupted
+                        && curl_code != CURLE_RANGE_ERROR
+                    {
+                        // A connection error: what arrived may be good.
+                        // The next attempt resumes from the file's size.
+                        t.original_offset = -1;
+                    } else {
+                        // A bad status, a checksum mismatch, a header
+                        // callback interrupt or a range error: what this
+                        // attempt wrote is garbage.
+                        truncate_transfer_file(t)?;
+                    }
+                }
                 // The old scan retried in original target order, before later targets.
                 let pos = self.pending.partition_point(|&next| next < idx);
                 self.pending.insert(pos, idx);
@@ -1557,6 +1577,30 @@ fn open_target_file(spec: &TargetSpec) -> LrResult<(Option<std::fs::File>, bool)
             "No target file/fd specified",
         ))
     }
+}
+
+/// `truncate_transfer_file`: cut the target back to where the failed
+/// attempt started (the resume offset, else empty).  A caller's descriptor
+/// is also rewound; the next attempt writes through a dup of it.
+fn truncate_transfer_file(t: &Target) -> LrResult<()> {
+    let offset = t.original_offset.max(0) as libc::off_t;
+    let rc = match &t.spec.fn_ {
+        Some(fn_) => {
+            let path = std::ffi::CString::new(fn_.as_str())
+                .map_err(|_| LrError::new(LrRc::Io, "ftruncate() failed: path contains NUL"))?;
+            unsafe { libc::truncate(path.as_ptr(), offset) }
+        }
+        None => unsafe { libc::ftruncate(t.spec.fd, offset) },
+    };
+    if rc == -1 {
+        let e = std::io::Error::last_os_error();
+        return Err(LrError::new(LrRc::Io, format!("ftruncate() failed: {e}")));
+    }
+    if t.spec.fn_.is_none() && unsafe { libc::lseek(t.spec.fd, offset, libc::SEEK_SET) } == -1 {
+        let e = std::io::Error::last_os_error();
+        return Err(LrError::new(LrRc::Io, format!("lseek() failed: {e}")));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1853,6 +1897,173 @@ mod tests {
         let file = std::fs::File::open(path).unwrap();
         let key = crate::checksum::c_str(key);
         (unsafe { libc::fgetxattr(file.as_raw_fd(), key.as_ptr(), std::ptr::null_mut(), 0) }) >= 0
+    }
+
+    /// A handle with these HTTP mirrors, in order.
+    fn http_mirrors(servers: &[&crate::testhttp::Server]) -> Rc<RefCell<Handle>> {
+        let mut handle = Handle::new().unwrap();
+        handle
+            .setopt(
+                crate::handle::lro::PROXY,
+                crate::handle::OptValue::Str(Some(String::new())),
+            )
+            .unwrap();
+        handle.adaptivemirrorsorting = 0;
+        for server in servers {
+            handle.internal_mirrorlist.push(InternalMirror {
+                url: server.url().to_string(),
+                preference: 0,
+                protocol: Protocol::Http,
+            });
+        }
+        Rc::new(RefCell::new(handle))
+    }
+
+    fn payload() -> Vec<u8> {
+        (0..200_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn retry_into_a_caller_fd_leaves_no_stale_tail() {
+        // The file is truncated and the descriptor rewound before retrying.
+        // A failed attempt that wrote more than the final size must not
+        // leave its tail behind the good copy.
+        let data = payload();
+        let mut longer = data.clone();
+        longer.extend_from_slice(&[7; 10_000]);
+        let cut = crate::testhttp::Server::start();
+        let good = crate::testhttp::Server::start();
+        cut.put("/file", &longer);
+        cut.cut("/file", data.len() + 5000);
+        good.put("/file", &data);
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        let file = std::fs::File::create(&dst).unwrap();
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: "file".into(),
+                fd: file.as_raw_fd(),
+                ..Default::default()
+            },
+            Some(http_mirrors(&[&cut, &good])),
+        )];
+        download(&mut targets, true, true).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_eq!(cut.requests().len(), 1);
+        assert_same_file(&dst, &data);
+    }
+
+    #[test]
+    fn retry_after_garbage_truncates_to_the_resume_point() {
+        // A completed transfer with the wrong bytes is garbage: truncate
+        // back to where the attempt started, so a longer bad copy leaves no
+        // tail behind.
+        let data = payload();
+        let mut longer = data.clone();
+        longer.reverse();
+        longer.extend_from_slice(&[7; 5000]);
+        let bad = crate::testhttp::Server::start();
+        let good = crate::testhttp::Server::start();
+        bad.put("/file", &longer);
+        good.put("/file", &data);
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        let sha256 = crate::checksum::checksum_fd(
+            ChecksumType::Sha256,
+            tempfile_with(&data),
+        )
+        .unwrap();
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: "file".into(),
+                fn_: Some(dst.to_str().unwrap().into()),
+                resume: true,
+                checksums: vec![(ChecksumType::Sha256, sha256)],
+                ..Default::default()
+            },
+            Some(http_mirrors(&[&bad, &good])),
+        )];
+        download(&mut targets, true, true).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_same_file(&dst, &data);
+    }
+
+    #[test]
+    fn a_bad_resumed_attempt_is_cut_back_and_the_next_one_starts_over() {
+        // The broken connection keeps 70000 bytes; the second mirror resumes
+        // from there but serves a damaged copy, which is cut back to 70000;
+        // the third attempt is past the resume limit and downloads the whole
+        // file, which must land at offset 0, not at the old resume point.
+        let data = payload();
+        let cut = crate::testhttp::Server::start();
+        let bad = crate::testhttp::Server::start();
+        let good = crate::testhttp::Server::start();
+        for server in [&cut, &bad, &good] {
+            server.put("/file", &data);
+        }
+        cut.cut("/file", 70_000);
+        bad.corrupt("/file", 150_000);
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        let sha256 =
+            crate::checksum::checksum_fd(ChecksumType::Sha256, tempfile_with(&data)).unwrap();
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: "file".into(),
+                fn_: Some(dst.to_str().unwrap().into()),
+                resume: true,
+                checksums: vec![(ChecksumType::Sha256, sha256)],
+                ..Default::default()
+            },
+            Some(http_mirrors(&[&cut, &bad, &good])),
+        )];
+        download(&mut targets, true, true).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_same_file(&dst, &data);
+        let ranges = |server: &crate::testhttp::Server| -> Vec<Option<String>> {
+            server.requests().into_iter().map(|r| r.range).collect()
+        };
+        assert_eq!(ranges(&cut), [None]);
+        assert_eq!(ranges(&bad), [Some("70000-".to_string())]);
+        assert_eq!(ranges(&good), [None], "one attempt, written from offset 0");
+    }
+
+    #[test]
+    fn retry_after_a_broken_connection_resumes_from_the_partial_data() {
+        // With resume on, a connection error keeps what arrived: the next
+        // attempt continues from the current size.
+        let data = payload();
+        let cut = crate::testhttp::Server::start();
+        let good = crate::testhttp::Server::start();
+        cut.put("/file", &data);
+        cut.cut("/file", 70_000);
+        good.put("/file", &data);
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out");
+        let mut targets = vec![Target::new(
+            TargetSpec {
+                path: "file".into(),
+                fn_: Some(dst.to_str().unwrap().into()),
+                resume: true,
+                ..Default::default()
+            },
+            Some(http_mirrors(&[&cut, &good])),
+        )];
+        download(&mut targets, true, true).unwrap();
+        assert_eq!(targets[0].rcode, LrRc::Ok);
+        assert_same_file(&dst, &data);
+        assert_eq!(good.requests()[0].range.as_deref(), Some("70000-"));
+    }
+
+    fn assert_same_file(path: &std::path::Path, data: &[u8]) {
+        let got = std::fs::read(path).unwrap();
+        assert!(got == data, "{} bytes, expected {} bytes", got.len(), data.len());
+    }
+
+    fn tempfile_with(data: &[u8]) -> std::fs::File {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(data).unwrap();
+        f
     }
 
     #[test]

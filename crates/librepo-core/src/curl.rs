@@ -129,6 +129,7 @@ pub const CURLOPT_PROXY_SSLKEYTYPE: CURLoption = 10257;
 pub const CURLE_OK: CURLcode = 0;
 pub const CURLE_WRITE_ERROR: CURLcode = 23;
 pub const CURLE_OPERATION_TIMEDOUT: CURLcode = 28;
+pub const CURLE_RANGE_ERROR: CURLcode = 33;
 pub const CURLE_ABORTED_BY_CALLBACK: CURLcode = 42;
 pub const CURLE_BAD_FUNCTION_ARGUMENT: CURLcode = 43;
 pub const CURLE_CONV_REQD: CURLcode = 76;
