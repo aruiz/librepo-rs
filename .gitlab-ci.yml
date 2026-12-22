@@ -1,0 +1,154 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# GitLab CI for librepo-rs
+#
+# Jobs:
+#   rust-tests    `cargo test`: the Rust unit tests, including the
+#                 gpg-binary tests and the loopback HTTP downloader tests.
+#   library       meson release build of build/librepo.so.0 (the exact
+#                 artifact that gets installed). Uploads the .so.
+#   e2e-dnf5      end-to-end: dnf5 (Fedora 45) running on the pipeline's
+#                 librepo.so.0 — cold `makecache --refresh` through real
+#                 metalinks/mirrors (updates metadata arrives as .zck),
+#                 warm `makecache`, `repoquery`, a package download, and
+#                 the python3-librepo bindings.
+#   e2e-dnf4      the same against DNF 4.14 on Rocky Linux 9, built from
+#                 source on EL9, as a downstream-compat check.
+#
+# The job images (registry.fedoraproject.org/fedora:45,
+# quay.io/rockylinux/rockylinux:9) do not ship git, so GIT_STRATEGY is
+# "none" and every job fetches the tested commit's tree through the REST
+# API archive endpoint (authorized with the job token) instead of a git
+# clone. If your runners use images that already contain git, delete
+# `GIT_STRATEGY: none` and the default:before_script.
+#
+# Assumes a Docker/Kubernetes executor (jobs replace files inside their
+# own ephemeral container, e.g. /usr/lib64/librepo.so.0) and internet
+# access (crates.io, the distro mirrors, sh.rustup.rs).
+
+stages: [test, e2e]
+
+workflow:
+  rules:
+    # Run pipelines for merge requests; for branches only when no MR is
+    # open (avoids duplicate pipelines); always for the default branch
+    # and tags.
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+variables:
+  GIT_STRATEGY: none
+  FEDORA_IMAGE: "registry.fedoraproject.org/fedora:45"
+  ROCKY_IMAGE: "quay.io/rockylinux/rockylinux:9"
+
+default:
+  interruptible: true
+  # No git in the images: fetch this commit's tree via the API.
+  before_script:
+    - curl -sSfL --header "JOB-TOKEN: $CI_JOB_TOKEN" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/repository/archive.tar.gz?sha=$CI_COMMIT_SHA" -o /tmp/src.tar.gz
+    - tar -xzf /tmp/src.tar.gz --strip-components=1 -C "$CI_PROJECT_DIR"
+
+# ---------------------------------------------------------------------------
+# Unit tests
+# ---------------------------------------------------------------------------
+
+rust-tests:
+  stage: test
+  image: $FEDORA_IMAGE
+  script:
+    - dnf -y -q install rust cargo gnupg2 glib2-devel pkgconf-pkg-config
+    - rustc --version
+    - cargo test
+
+# The librepo.so.0 that would be installed.
+library:
+  stage: test
+  image: $FEDORA_IMAGE
+  script:
+    - dnf -y -q install rust cargo gnupg2 glib2-devel pkgconf-pkg-config meson ninja-build gcc binutils python3
+    - rustc --version
+    - meson setup build -Ddocs=disabled
+    - meson compile -C build
+    # The whole drop-in contract hangs off this: dnf links DT_NEEDED
+    # librepo.so.0. meson-dist.py passes -Wl,-soname; assert it held.
+    - 'readelf -d build/librepo.so.0 | grep -F "Library soname: [librepo.so.0]"'
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - build/librepo.so.0
+      - build/librepo.so.0.debug
+
+# ---------------------------------------------------------------------------
+# End-to-end against real dnf
+# ---------------------------------------------------------------------------
+
+e2e-dnf5:
+  stage: e2e
+  image: $FEDORA_IMAGE
+  needs:
+    - job: library
+    - job: rust-tests
+      artifacts: false
+  retry: 1
+  script:
+    # Swap the pipeline's library in: every later command, dnf itself
+    # included, runs on top of it.
+    - test -f /usr/lib64/librepo.so.0
+    - install -m 0755 build/librepo.so.0 /usr/lib64/librepo.so.0
+    - install -m 0644 build/librepo.so.0.debug /usr/lib64/librepo.so.0.debug
+    - dnf5 --version | grep -E '^dnf5 version 5\.'
+    - ldd /usr/bin/dnf5 | grep librepo.so.0
+    # Cold metadata refresh through real metalinks/mirrors; the updates
+    # repository arrives as .zck (zchunk path).
+    - dnf -q makecache --refresh
+    # Warm local load with the checksum cache (dnf5's no-refresh path).
+    - dnf -q makecache
+    - test -n "$(dnf -q repoquery bash)"
+    - dnf -q repoquery bash | grep -E '^bash-'
+    # Package batch download.
+    - dnf -q install --downloadonly -y tcsh
+    - test -n "$(find /var/cache/libdnf5 -name '*.rpm' -print -quit)"
+    # python3-librepo bindings on the same library (this also pulls in
+    # python3; the base image has none). The smoke test runs local and
+    # file:// repo loads with checksums from the in-tree fixtures.
+    - dnf -y -q install python3-librepo
+    - python3 ci/bindings-smoke.py test-data/basic
+
+e2e-dnf4:
+  stage: e2e
+  image: $ROCKY_IMAGE
+  needs:
+    - job: rust-tests
+      artifacts: false
+    - job: library
+      artifacts: false
+  retry: 1
+  script:
+    # EL9's rust and meson are too old (need Rust >= 1.88, meson >= 1.0):
+    # bring recent ones in.
+    - dnf -y -q install gcc binutils pkgconf-pkg-config glib2-devel python3-pip gnupg2 tar
+    - pip3 install --no-input "meson>=1.0" ninja
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+    - export PATH="$HOME/.cargo/bin:$PATH"
+    - rustc --version
+    - meson setup build -Ddocs=disabled
+    - meson compile -C build
+    # Same swap-in, now for DNF 4 (libdnf) and its python3-librepo.
+    - test -f /usr/lib64/librepo.so.0
+    - install -m 0755 build/librepo.so.0 /usr/lib64/librepo.so.0
+    - dnf --version | grep -E '^4\.'
+    - dnf -q makecache --refresh
+    - dnf -q repoinfo > /dev/null
+    - dnf -q install --downloadonly -y tcsh
+    - test -n "$(find /var/cache/dnf -name '*.rpm' -print -quit)"
+    - dnf -y -q install python3-librepo
+    - python3 ci/bindings-smoke.py test-data/basic
