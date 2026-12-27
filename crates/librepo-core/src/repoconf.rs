@@ -48,8 +48,8 @@ pub enum KeyFileError {
 }
 
 /// Multiline continuation preprocessing: a line starting with a space
-/// continues the previous logical line, joined with a newline after a
-/// dangling '=' or a ';' otherwise.
+/// continues the previous logical line, joined with a ';' unless that one
+/// ends with '='.
 fn normalize_continuations(data: &str) -> String {
     let mut logical_lines: Vec<String> = Vec::new();
     for line in data.replace('\t', " ").split('\n') {
@@ -58,8 +58,9 @@ fn normalize_continuations(data: &str) -> String {
         }
         let continuation = line.starts_with(' ').then(|| logical_lines.last_mut()).flatten();
         if let Some(last) = continuation {
-            let sep = if last.ends_with('=') { '\n' } else { ';' };
-            last.push(sep);
+            if !last.trim_end().ends_with('=') {
+                last.push(';');
+            }
             last.push_str(line.trim_start());
             continue;
         }
@@ -135,9 +136,7 @@ impl KeyFile {
             KeyFileError::Parse("Key file does not start with a group".to_string())
         })?;
         let key = line[..eq].trim().to_ascii_lowercase();
-        // GLib: value keeps leading whitespace after '=', trailing
-        // whitespace stripped (with the exception of newlines)
-        let value = line[eq + 1..].trim_matches('\n').trim_end().to_string();
+        let value = line[eq + 1..].trim().to_string();
         if g
             .entries
             .iter()
@@ -332,8 +331,12 @@ impl KeyFile {
 // Value parsing helpers
 // ---------------------------------------------------------------------------
 
-/// Parse metadata_expire: number + optional single unit char s/m/h/d.
+/// Parse metadata_expire: number + optional single unit char s/m/h/d, or -1
+/// for never.
 pub fn parse_metadata_expire(value: &str) -> LrResult<i64> {
+    if value.trim() == "-1" {
+        return Ok(-1);
+    }
     parse_unit_value(value, &['s', 'm', 'h', 'd'], &[1, 60, 3600, 86400], "metadata_expire")
         .map(|(v, _unit)| v)
 }
