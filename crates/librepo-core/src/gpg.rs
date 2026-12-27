@@ -188,13 +188,12 @@ fn check_signature_in(
         };
         let mut parts = payload.split_whitespace();
         match parts.next().unwrap_or("") {
-            "GOODSIG" | "VALIDSIG" => {
+            // One good signature is enough, whatever the others are.
+            // VALIDSIG doesn't count: gpg also prints it after EXPSIG,
+            // EXPKEYSIG and REVKEYSIG.
+            "GOODSIG" => {
                 saw_signature_status = true;
                 goodsig = true;
-            }
-            "BADSIG" => {
-                saw_signature_status = true;
-                goodsig = false;
             }
             "ERRSIG" => {
                 saw_signature_status = true;
@@ -211,11 +210,11 @@ fn check_signature_in(
                 key_expired = true;
             }
             "SIGEXPIRED" | "EXPSIG" => {
+                saw_signature_status = true;
                 sig_expired = true;
             }
-            "EXPKEYSIG" | "REVKEYSIG" => {
+            "BADSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
                 saw_signature_status = true;
-                goodsig = false;
             }
             _ => {}
         }
@@ -467,6 +466,67 @@ mod tests {
 
         crate::util::remove_dir(&home);
         crate::util::remove_dir(&other_home);
+    }
+
+    /// Run gpg as if it were 2020 or, with `None`, now.
+    fn gpg(home: &str, year: Option<&str>, args: &[&str]) {
+        let mut gpg = std::process::Command::new("gpg");
+        gpg.args(["--homedir", home, "--batch", "--quiet", "--yes", "--passphrase", ""]);
+        gpg.args(["--pinentry-mode", "loopback"]);
+        if let Some(year) = year {
+            gpg.args(["--faked-system-time", &format!("{year}0101T000000")]);
+        }
+        let out = gpg.args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// gpg reports these with VALIDSIG as well, and exits with 0 for some.
+    #[test]
+    fn expired_and_revoked_signatures_are_bad() {
+        let home = tmp_home();
+        let path = |name: &str| format!("{home}/{name}");
+        std::fs::write(path("data"), "data").unwrap();
+        for (name, expire) in [("expired", "1y"), ("revoked", "never"), ("good", "never")] {
+            gpg(&home, Some("2020"), &["--quick-gen-key", name, "ed25519", "sign", expire]);
+            let sig = path(name);
+            gpg(&home, Some("2020"), &["-u", name, "-o", &sig, "--detach-sign", &path("data")]);
+        }
+        let sig = path("expired-signature");
+        let args = ["--default-sig-expire", "1y", "-u", "good", "-o", &sig, "--detach-sign"];
+        gpg(&home, Some("2020"), &[&args[..], &[&path("data")]].concat());
+
+        let revocations = std::fs::read_dir(path("openpgp-revocs.d")).unwrap();
+        for file in revocations.map(|f| f.unwrap().path()) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            if text.contains("revoked") {
+                let import = path("revocation");
+                std::fs::write(&import, text.replace(":-----BEGIN", "-----BEGIN")).unwrap();
+                gpg(&home, None, &["--import", &import]);
+            }
+        }
+
+        let check = |name: &str| check_signature(&path(name), &path("data"), Some(&home));
+        check("good").unwrap();
+        for (name, reason) in [
+            ("expired", "key has expired"),
+            ("expired-signature", "signature has expired"),
+            ("revoked", "Bad PGP signature"),
+        ] {
+            let err = check(name).expect_err(name);
+            assert_eq!(err.code, LrRc::BadGpg, "{name}");
+            assert!(err.msg.contains(reason), "{name}: {}", err.msg);
+
+            // Next to a good signature it does no harm.  gpg stops at an
+            // expired signature, so that one has to come last.
+            let [bad, good] = [name, "good"].map(|name| std::fs::read(path(name)).unwrap());
+            std::fs::write(path("both"), [&good[..], &bad].concat()).unwrap();
+            check("both").unwrap_or_else(|e| panic!("good and {name}: {}", e.msg));
+            if name != "expired-signature" {
+                std::fs::write(path("both"), [&bad[..], &good].concat()).unwrap();
+                check("both").unwrap_or_else(|e| panic!("{name} and good: {}", e.msg));
+            }
+        }
+        crate::util::remove_dir(&home);
     }
 
     #[test]
