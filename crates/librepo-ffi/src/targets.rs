@@ -64,12 +64,9 @@ pub type LrUrlVars = GSList;
 // Handles / results
 // ---------------------------------------------------------------------------
 
-/// `LrHandle` (handle_internal.h): Rust state + the two GRegex pointers.
 #[repr(C)]
 pub struct LrHandle {
     pub state: *mut c_void, // Box<Rc<RefCell<librepo_core::handle::Handle>>>
-    pub metalink_exclude_domain: *mut crate::glib_ffi::GRegex,
-    pub metalink_exclude_location: *mut crate::glib_ffi::GRegex,
 }
 
 /// `LrResult` state (opaque in result.h).

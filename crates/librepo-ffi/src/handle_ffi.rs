@@ -56,8 +56,6 @@ pub unsafe extern "C" fn lr_handle_init() -> *mut LrHandle {
             let state: Box<HandleState> = Box::new(Rc::new(RefCell::new(core)));
             let h = Box::new(LrHandle {
                 state: Box::into_raw(state) as *mut c_void,
-                metalink_exclude_domain: std::ptr::null_mut(),
-                metalink_exclude_location: std::ptr::null_mut(),
             });
             Box::into_raw(h)
         }
@@ -72,14 +70,7 @@ pub unsafe extern "C" fn lr_handle_free(handle: *mut LrHandle) {
         return;
     }
     unsafe {
-        let h = &mut *handle;
-        if !h.metalink_exclude_domain.is_null() {
-            glib_ffi::g_regex_unref(h.metalink_exclude_domain);
-        }
-        if !h.metalink_exclude_location.is_null() {
-            glib_ffi::g_regex_unref(h.metalink_exclude_location);
-        }
-        let state = h.state as *mut HandleState;
+        let state = (*handle).state as *mut HandleState;
         if !state.is_null() {
             drop(Box::from_raw(state));
         }
@@ -90,6 +81,46 @@ pub unsafe extern "C" fn lr_handle_free(handle: *mut LrHandle) {
 // ---------------------------------------------------------------------------
 // setopt (typed entry points called from shim.c)
 // ---------------------------------------------------------------------------
+
+struct Regex(*mut glib_ffi::GRegex);
+
+// GRegex is immutable, with atomic reference counts.
+unsafe impl Send for Regex {}
+
+impl Regex {
+    fn matches(&self, text: &str) -> bool {
+        let text = std::ffi::CString::new(text).unwrap_or_default();
+        unsafe { glib_ffi::g_regex_match(self.0, text.as_ptr(), 0, std::ptr::null_mut()) != 0 }
+    }
+}
+
+impl Drop for Regex {
+    fn drop(&mut self) {
+        unsafe { glib_ffi::g_regex_unref(self.0) };
+    }
+}
+
+/// The value of a metalink exclusion option. An empty pattern excludes
+/// nothing.
+fn exclusion(pattern: &str) -> Result<OptValue, LrError> {
+    if pattern.is_empty() {
+        return Ok(OptValue::Regex(Rc::new(|_: &str| false)));
+    }
+    let pattern = std::ffi::CString::new(pattern).unwrap_or_default();
+    let regex = unsafe {
+        glib_ffi::g_regex_new(
+            pattern.as_ptr(),
+            glib_ffi::G_REGEX_CASELESS,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if regex.is_null() {
+        return Err(LrError::new(LrRc::BadOptArg, "Bad LRO_METALINK_EXCLUDE value"));
+    }
+    let regex = Regex(regex);
+    Ok(OptValue::Regex(Rc::new(move |text: &str| regex.matches(text))))
+}
 
 unsafe fn setopt_impl(
     handle: *mut LrHandle,
@@ -105,65 +136,15 @@ unsafe fn setopt_impl(
             .cloned()
             .ok_or_else(|| LrError::new(LrRc::BadFuncArg, "No handle specified"))?;
 
-        // Metalink exclusion options also manage the GRegex pointers in
-        // the C struct.
-        if option == librepo_core::handle::lro::METALINK_EXCLUDE_DOMAIN
-            || option == librepo_core::handle::lro::METALINK_EXCLUDE_LOCATION
-        {
-            if let OptValue::Str(pattern) = &value {
-                let pattern = pattern.clone().unwrap_or_default();
-                let h = unsafe { &mut *handle };
-                let field = if option == librepo_core::handle::lro::METALINK_EXCLUDE_DOMAIN {
-                    &mut h.metalink_exclude_domain
-                } else {
-                    &mut h.metalink_exclude_location
-                };
-                if pattern.is_empty() {
-                    if !field.is_null() {
-                        glib_ffi::g_regex_unref(*field);
-                        *field = std::ptr::null_mut();
-                    }
-                } else {
-                    let c = std::ffi::CString::new(pattern.clone()).unwrap_or_default();
-                    let mut gerr: *mut GError = std::ptr::null_mut();
-                    let re = unsafe {
-                        glib_ffi::g_regex_new(
-                            c.as_ptr(),
-                            glib_ffi::G_REGEX_CASELESS,
-                            0,
-                            &mut gerr,
-                        )
-                    };
-                    if re.is_null() {
-                        if !gerr.is_null() {
-                            unsafe { glib_ffi::g_error_free(gerr) };
-                        }
-                        return Err(LrError::new(
-                            LrRc::BadOptArg,
-                            "Bad LRO_METALINK_EXCLUDE value",
-                        ));
-                    }
-                    if !field.is_null() {
-                        glib_ffi::g_regex_unref(*field);
-                    }
-                    *field = re;
-                }
-                // Wrap the (possibly just-compiled) regex as a predicate.
-                // The raw pointer is smuggled through usize (usize: Send).
-                let re_addr = *field as usize;
-                let value = OptValue::Regex(Rc::new(move |s: &str| {
-                    if re_addr == 0 {
-                        return false;
-                    }
-                    let re = re_addr as *mut glib_ffi::GRegex;
-                    let c = std::ffi::CString::new(s).unwrap_or_default();
-                    unsafe { glib_ffi::g_regex_match(re, c.as_ptr(), 0, std::ptr::null_mut()) != 0 }
-                }));
-                let mut core = state.borrow_mut();
-                return core.setopt(option, value);
+        use librepo_core::handle::lro::{METALINK_EXCLUDE_DOMAIN, METALINK_EXCLUDE_LOCATION};
+        let value = match value {
+            OptValue::Str(pattern)
+                if matches!(option, METALINK_EXCLUDE_DOMAIN | METALINK_EXCLUDE_LOCATION) =>
+            {
+                exclusion(&pattern.unwrap_or_default())?
             }
-        }
-
+            value => value,
+        };
         let mut core = state.borrow_mut();
         core.setopt(option, value)
     })
