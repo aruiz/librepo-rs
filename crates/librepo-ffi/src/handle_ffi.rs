@@ -467,7 +467,8 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_strv(
         _ => getinfo_fail!(err),
     };
     *out = match v {
-        Some(v) if !v.is_empty() => unsafe { vec_to_strv(v) },
+        // An empty LRO_YUMDLIST is a choice of its own, not an unset one.
+        Some(v) if !v.is_empty() || option == 11 => unsafe { vec_to_strv(v) },
         _ => std::ptr::null_mut(),
     };
     1
@@ -1287,6 +1288,24 @@ mod result_tests {
                     lr_result_clear(fixture.result);
                     assert_eq!(fixture.views(), EMPTY);
                     assert_eq!(lr_yum_repomd_get_age(fixture.result), -1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_yumdlist_differs_from_none() {
+        let fixture = Fixture::new();
+        let empty = [null::<c_char>()];
+        for (list, is_set) in [(null(), false), (empty.as_ptr(), true)] {
+            unsafe {
+                assert_eq!(rust_lr_handle_setopt_strv(fixture.handle, null_mut(), lro::YUMDLIST, list), 1);
+                let mut out: *mut *mut c_char = null_mut();
+                assert_eq!(rust_lr_handle_getinfo_strv(fixture.handle, null_mut(), 11, &mut out), 1);
+                assert_eq!(!out.is_null(), is_set);
+                if is_set {
+                    assert!((*out).is_null());
+                    glib_ffi::g_strfreev(out);
                 }
             }
         }

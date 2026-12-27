@@ -1419,6 +1419,7 @@ fn record_errors(errors: Vec<String>) -> LrResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::{lro, repotype, OptValue};
 
     #[test]
     fn metadata_progress_sums_per_repository_and_pulses_on_retry() {
@@ -2337,5 +2338,25 @@ mod tests {
         let repomd = result.repomd.as_ref().unwrap();
         assert_eq!(repomd.records.len(), 6);
         assert_eq!(repomd.highest_timestamp().unwrap(), 1721310607);
+    }
+
+    #[test]
+    fn an_empty_record_list_loads_repomd_only() {
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-data/basic");
+        for (list, records) in [(None, 6), (Some(vec![]), 0)] {
+            let handle = Rc::new(RefCell::new(Handle::new().unwrap()));
+            for (option, value) in [
+                (lro::URLS, OptValue::Strv(Some(vec![format!("file://{repo}")]))),
+                (lro::REPOTYPE, OptValue::Long(repotype::YUMREPO)),
+                (lro::LOCAL, OptValue::Long(1)),
+                (lro::YUMDLIST, OptValue::Strv(list)),
+            ] {
+                handle.borrow_mut().setopt(option, value).unwrap();
+            }
+            let mut result = ResultObj::default();
+            perform(&handle, &mut result).unwrap();
+            assert_eq!(result.repo.unwrap().paths.len(), records);
+            assert_eq!(result.repomd.unwrap().records.len(), 6);
+        }
     }
 }

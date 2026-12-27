@@ -801,7 +801,9 @@ impl Handle {
                 Ok(())
             }
             (YUMDLIST, OptValue::Strv(list)) => {
-                self.yumdlist = list.filter(|l| !l.is_empty());
+                // An empty list means repomd.xml only (`LR_YUM_REPOMDONLY`),
+                // no list every record.
+                self.yumdlist = list;
                 Ok(())
             }
             (YUMBLIST, OptValue::Strv(list)) => {
