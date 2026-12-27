@@ -17,7 +17,8 @@ development files, libcurl and `gpg`.
 ```sh
 meson setup build
 meson compile -C build
-cargo test
+meson test -C build     # tests of the C API of that library
+cargo test              # all the tests
 ```
 
 `meson install -C build` installs the library, headers and `librepo.pc`.

@@ -96,8 +96,8 @@ def build(out, mode, profile=None):
     directory = out / mode
     extra = [f'-Dpgo_profile={profile}'] if profile else []
     start = time.monotonic()
-    run(['meson', 'setup', directory, '--buildtype=release', '-Ddocs=disabled',
-         f'-Dpgo_stage={mode}', *extra], log=out / f'{mode}-setup.log')
+    run(['meson', 'setup', directory, '--buildtype=release', '-Dtests=enabled',
+         '-Ddocs=disabled', f'-Dpgo_stage={mode}', *extra], log=out / f'{mode}-setup.log')
     run(['meson', 'compile', '-C', directory], log=out / f'{mode}-build.log')
     return time.monotonic() - start
 
@@ -365,6 +365,8 @@ def main():
     abi_results = {}
     for mode in MODES:
         directory = out / mode
+        run(['meson', 'test', '-C', directory, '--no-rebuild', '--print-errorlogs'], env=env,
+            log=out / f'{mode}-tests.log')
         dso, debug, layout = install(out, mode)
         abi = exports(dso)
         dump(out / f'{mode}-exports.json', sorted(abi))

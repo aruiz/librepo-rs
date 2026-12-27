@@ -130,6 +130,27 @@ configure_file(
 )
 
 # ---------------------------------------------------------------------------
+# ABI tests
+#
+# Rust programs that load the very librepo.so.0 that gets installed and
+# call it as C would.
+# ---------------------------------------------------------------------------
+
+if get_option('tests').allowed()
+  test('abi', cargo,
+    args: [
+      'test', '-p', 'librepo-ffi', '--test', 'abi',
+      '--manifest-path', meson.project_source_root() / 'Cargo.toml',
+      '--target-dir', meson.current_build_dir() / 'cargo-target',
+    ],
+    env: {'LIBREPO_SO': librepo[0].full_path()},
+    depends: librepo,
+    # cargo builds the tests first
+    timeout: 600,
+  )
+endif
+
+# ---------------------------------------------------------------------------
 # API documentation (Doxygen HTML)
 # ---------------------------------------------------------------------------
 
@@ -159,6 +180,7 @@ if doxygen.found()
 endif
 
 summary({
+  'ABI tests': get_option('tests').allowed(),
   'API docs (doxygen)': doxygen.found(),
   'install prefix': get_option('prefix'),
 }, section: 'librepo')

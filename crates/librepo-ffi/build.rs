@@ -52,21 +52,6 @@ fn main() {
     }
     build.compile("lrshim");
 
-    // The variadic shim entry points are not referenced by Rust code and
-    // are not part of rustc's cdylib export list; keep them alive against
-    // --gc-sections AND export them from the shared object.
-    for sym in [
-        "lr_pathconcat",
-        "lr_handle_setopt",
-        "lr_handle_getinfo",
-        "lr_result_getinfo",
-        "lr_yum_repoconf_getinfo",
-        "lr_yum_repoconf_setopt",
-    ] {
-        println!("cargo:rustc-link-arg=-Wl,-u,{sym}");
-        println!("cargo:rustc-link-arg=-Wl,--export-dynamic-symbol={sym}");
-    }
-
     for path in ["build.rs", "shim", "include", "src"] {
         println!("cargo:rerun-if-changed={path}");
     }

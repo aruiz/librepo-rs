@@ -5,6 +5,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+option('tests', type: 'feature', value: 'auto',
+  description: 'Test the built library through its C API')
 option('docs', type: 'feature', value: 'auto',
   description: 'Build the API documentation with Doxygen')
 option('pgo_stage', type: 'combo', choices: ['off', 'control', 'throughput', 'generate', 'use'],

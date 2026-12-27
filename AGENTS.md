@@ -13,10 +13,11 @@ Understand what you submit. You should be able to explain every line of a
 change, why it's needed and why it's right. If you can't, it isn't ready.
 Be honest in reviews about which parts you're unsure of.
 
-Test it. Run `cargo test` and build `librepo.so.0` with `meson compile
--C build`. For changes to download, metadata or ABI behaviour, also
-run real dnf on the library, in a container. Say in the commit or the
-review what you tested and how. A change nobody ran isn't done.
+Test it. Run `cargo test`, build `librepo.so.0` with `meson compile -C
+build`, and run the ABI tests on it with `meson test -C build`. For
+changes to download, metadata or ABI behaviour, also run real dnf on the
+library, in a container. Say in the commit or the review what you tested
+and how. A change nobody ran isn't done.
 
 ## Commit messages
 

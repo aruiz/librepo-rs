@@ -8,10 +8,11 @@
 # GitLab CI for librepo-rs
 #
 # Jobs:
-#   rust-tests    `cargo test`: the Rust unit tests, including the
-#                 gpg-binary tests and the loopback HTTP downloader tests.
-#   library       meson release build of build/librepo.so.0 (the exact
-#                 artifact that gets installed). Uploads the .so.
+#   rust-tests    `cargo test`: the unit tests, and the ABI tests on
+#                 cargo's build of the library.
+#   abi-tests     meson release build of build/librepo.so.0 (the exact
+#                 artifact that gets installed) + the ABI tests on it.
+#                 Uploads the .so.
 #   e2e-dnf5      end-to-end: dnf5 (Fedora 45) running on the pipeline's
 #                 librepo.so.0 — cold `makecache --refresh` through real
 #                 metalinks/mirrors (updates metadata arrives as .zck),
@@ -64,22 +65,23 @@ rust-tests:
   stage: test
   image: $FEDORA_IMAGE
   script:
-    - dnf -y -q install rust cargo gnupg2 glib2-devel pkgconf-pkg-config
+    - dnf -y -q install rust cargo gcc-c++ gnupg2 glib2-devel pkgconf-pkg-config
     - rustc --version
     - cargo test
 
-# The librepo.so.0 that would be installed.
-library:
+# The ABI tests, on the very librepo.so.0 that would be installed.
+abi-tests:
   stage: test
   image: $FEDORA_IMAGE
   script:
-    - dnf -y -q install rust cargo gnupg2 glib2-devel pkgconf-pkg-config meson ninja-build gcc binutils python3
+    - dnf -y -q install rust cargo gnupg2 glib2-devel pkgconf-pkg-config meson ninja-build gcc-c++ binutils python3
     - rustc --version
     - meson setup build -Ddocs=disabled
     - meson compile -C build
     # The whole drop-in contract hangs off this: dnf links DT_NEEDED
     # librepo.so.0. meson-dist.py passes -Wl,-soname; assert it held.
     - 'readelf -d build/librepo.so.0 | grep -F "Library soname: [librepo.so.0]"'
+    - meson test -C build
   artifacts:
     when: always
     expire_in: 1 week
@@ -95,7 +97,7 @@ e2e-dnf5:
   stage: e2e
   image: $FEDORA_IMAGE
   needs:
-    - job: library
+    - job: abi-tests
     - job: rust-tests
       artifacts: false
   retry: 1
@@ -129,7 +131,7 @@ e2e-dnf4:
   needs:
     - job: rust-tests
       artifacts: false
-    - job: library
+    - job: abi-tests
       artifacts: false
   retry: 1
   script:
@@ -140,7 +142,7 @@ e2e-dnf4:
     - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
     - export PATH="$HOME/.cargo/bin:$PATH"
     - rustc --version
-    - meson setup build -Ddocs=disabled
+    - meson setup build -Dtests=disabled -Ddocs=disabled
     - meson compile -C build
     # Same swap-in, now for DNF 4 (libdnf) and its python3-librepo.
     - test -f /usr/lib64/librepo.so.0
