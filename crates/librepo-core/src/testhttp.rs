@@ -35,11 +35,24 @@ impl Request {
     }
 }
 
+/// How to answer a request for several ranges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MultiRange {
+    /// All of them, as multipart/byteranges.
+    #[default]
+    Parts,
+    /// The first one only, as a single-part answer.
+    First,
+    /// Everything from the first to the last, as a single-part answer.
+    Span,
+}
+
 #[derive(Default)]
 struct State {
     files: HashMap<String, Vec<u8>>,
     /// More ranges than this get the whole file (Apache's MaxRanges).
     max_ranges: Option<usize>,
+    multi_range: MultiRange,
     /// Bytes to flip in served data: (path, file offset).
     corrupt: Vec<(String, usize)>,
     /// Close the connection after this many body bytes: (path, bytes).
@@ -94,6 +107,10 @@ impl Server {
         self.state.lock().unwrap().max_ranges = max;
     }
 
+    pub fn answer_multi_range(&self, how: MultiRange) {
+        self.state.lock().unwrap().multi_range = how;
+    }
+
     pub fn corrupt(&self, path: &str, offset: usize) {
         self.state.lock().unwrap().corrupt.push((path.to_string(), offset));
     }
@@ -143,7 +160,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
 
     let mut st = state.lock().unwrap();
     let Some(mut data) = st.files.get(&path).cloned() else {
-        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
         st.requests.push(Request { path, range, status: 404, sent: 0 });
         return;
     };
@@ -170,6 +187,11 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         })
         .unwrap_or_default();
     let allowed = st.max_ranges.is_none_or(|max| ranges.len() <= max);
+    let ranges = match (st.multi_range, &ranges[..]) {
+        (MultiRange::First, [first, _, ..]) if allowed => vec![*first],
+        (MultiRange::Span, [first, .., last]) if allowed => vec![(first.0, last.1)],
+        _ => ranges,
+    };
     let mut head = String::new();
     let (status, body) = if ranges.is_empty() || !allowed {
         head.push_str("HTTP/1.1 200 OK\r\n");

@@ -206,7 +206,12 @@ unsafe fn build_core_target(
             byterangeend: t.byterangeend,
             range: cstr_opt(t.range),
             no_cache: t.no_cache != 0,
-            is_zchunk: t.is_zchunk != 0,
+            // The public struct does not carry the zchunk header size yet,
+            // without which a zchunk download cannot verify anything:
+            // download such targets as plain files, as before.
+            is_zchunk: false,
+            zck_header_size: 0,
+            zck_file_checksum: None,
             progresscb,
             endcb,
             mirrorfailurecb,

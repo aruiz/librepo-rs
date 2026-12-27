@@ -95,6 +95,7 @@ impl ChecksumType {
 use crate::rcodes::{LrError, LrResult};
 
 /// Streaming checksum context.
+#[derive(Clone)]
 pub enum ChecksumCtx {
     Md5(Md5),
     Sha1(Sha1),
@@ -203,7 +204,7 @@ pub fn checksum_fd(type_: ChecksumType, fd: File) -> LrResult<String> {
     checksum_file(type_, &fd)
 }
 
-fn checksum_file(type_: ChecksumType, mut file: &File) -> LrResult<String> {
+pub(crate) fn checksum_file(type_: ChecksumType, mut file: &File) -> LrResult<String> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| LrError::new(LrRc::Io, format!("lseek() failed: {}", e)))?;
     let mut ctx = ChecksumCtx::new(type_)?;
@@ -412,6 +413,12 @@ pub fn checksum_package_preflight(
         return Ok(true);
     }
     checksum_fd_compare(type_, fd, expected, !transient).map(|(matches, _)| matches)
+}
+
+/// Whether the checksum cache of `file` is current and records `expected`;
+/// never hashes and never writes.
+pub(crate) fn cached_digest_matches(type_: ChecksumType, file: &File, expected: &str) -> bool {
+    transient_cache_hit(type_, file, expected)
 }
 
 fn transient_cache_hit(type_: ChecksumType, file: &File, expected: &str) -> bool {

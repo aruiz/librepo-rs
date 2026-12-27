@@ -357,10 +357,7 @@ mod tests {
         let rec = repomd.get_record("primary").unwrap();
         let href = rec.location_href.as_deref().unwrap();
         let primary = std::fs::read(format!("{repo}/{href}")).unwrap();
-        let checksum = {
-            let file = std::fs::File::open(format!("{repo}/{href}")).unwrap();
-            crate::checksum::checksum_fd(crate::checksum::ChecksumType::Sha256, file).unwrap()
-        };
+        let checksum = librepo_zchunk::to_hex(&librepo_zchunk::HashType::Sha256.digest(&primary));
         assert_eq!(href, format!("repodata/{checksum}-primary.xml.gz"));
         assert_eq!(rec.checksum_type.as_deref(), Some("sha256"));
         assert_eq!(rec.checksum.as_deref(), Some(checksum.as_str()));

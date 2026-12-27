@@ -10,6 +10,7 @@
 //! A synchronous curl-multi event loop driving per-target state machines
 //! with mirror failover, adaptive mirror sorting, xattr-gated resume,
 //! streaming checksums, byte-range windows and callback propagation.
+//! What to request for a zchunk target is up to `zck::Download`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +18,7 @@ use std::ffi::c_void;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::rc::Rc;
+
 
 use crate::checksum::{clear_file_cache, compare_file_digest, ChecksumCtx, ChecksumType};
 use crate::curl::*;
@@ -26,6 +28,9 @@ use crate::lrmirrorlist::{detect_protocol, InternalMirror, Protocol};
 use crate::rcodes::{LrError, LrRc, LrResult};
 
 use crate::util::{is_local_path, pathconcat};
+use crate::zck;
+
+use librepo_zchunk::{FileId, SourceIndex};
 
 pub const LR_DOWNLOADER_MAXIMAL_RESUME_COUNT: i64 = 1;
 pub const XATTR_LIBREPRO_DOWNLOADINPROGRESS: &str = "user.librepo.downloadinprogress";
@@ -61,6 +66,12 @@ pub struct TargetSpec<'a> {
     pub range: Option<String>,
     pub no_cache: bool,
     pub is_zchunk: bool,
+    /// Size of the zchunk header, lead included (repomd's `header-size`).
+    pub zck_header_size: i64,
+    /// Whole-file checksum of a zchunk target, when known (repomd.xml
+    /// records): verifies the finished file and seeds the checksum cache.
+    /// The zchunk header is checked against `checksums`.
+    pub zck_file_checksum: Option<(ChecksumType, String)>,
     pub progresscb: Option<ProgressFn<'a>>,
     pub endcb: Option<EndFn<'a>>,
     pub mirrorfailurecb: Option<MirrorFailureFn<'a>>,
@@ -83,6 +94,8 @@ impl<'a> Default for TargetSpec<'a> {
             range: None,
             no_cache: false,
             is_zchunk: false,
+            zck_header_size: 0,
+            zck_file_checksum: None,
             progresscb: None,
             endcb: None,
             mirrorfailurecb: None,
@@ -108,6 +121,10 @@ pub struct Target<'a> {
     tried_mirrors: Vec<u32>,
     resume_count: i64,
     original_offset: i64,
+    /// State of a zchunk download, from the first attempt on; the running
+    /// transfer borrows it.
+    zck: Option<Box<zck::Download>>,
+    zck_progress: (f64, f64),
     // Outcome (copied into the target the caller sees)
     pub rcode: LrRc,
     pub err: Option<String>,
@@ -125,12 +142,20 @@ impl<'a> Target<'a> {
             tried_mirrors: Vec::new(),
             resume_count: 0,
             original_offset: -1,
+            zck: None,
+            zck_progress: (0.0, 0.0),
             rcode: LrRc::Ok,
             err: None,
             usedmirror: None,
             effectiveurl: None,
             cb_return_code: CbReturn::Ok,
         }
+    }
+
+    /// Zchunk progress totals (`total_to_download`, `downloaded`) of the
+    /// last batch, for zchunk targets.
+    pub fn zck_progress(&self) -> Option<(f64, f64)> {
+        self.spec.is_zchunk.then_some(self.zck_progress)
     }
 
     /// Forget the outcome of an earlier download.
@@ -233,6 +258,8 @@ struct TransferState<'a> {
 
     progresscb: Option<ProgressFn<'a>>,
     cb_return_code: CbReturn,
+
+    zck: Option<Box<zck::Download>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -281,8 +308,13 @@ unsafe extern "C" fn xferinfo_cb(
 ) -> std::ffi::c_int {
     catch_abort(|| {
         let ts = unsafe { &mut *(userdata as *mut TransferState) };
+        let (total, now) = match &ts.zck {
+            // The whole target, not this transfer.
+            Some(download) => download.progress(dltotal as f64),
+            None => (dltotal as f64, dlnow as f64),
+        };
         if let Some(cb) = ts.progresscb.as_mut() {
-            let rc = cb(dltotal as f64, dlnow as f64);
+            let rc = cb(total, now);
             ts.cb_return_code = rc;
             rc as std::ffi::c_int
         } else {
@@ -294,6 +326,9 @@ unsafe extern "C" fn xferinfo_cb(
 impl<'a> TransferState<'a> {
     /// Store a piece of the body.
     fn write(&mut self, data: &[u8]) -> usize {
+        if let Some(download) = self.zck.as_mut() {
+            return if download.write(data) { data.len() } else { 0 };
+        }
         let all = data.len() as i64;
         let range_start = self.byterangestart;
         let range_end = self.byterangeend;
@@ -354,8 +389,12 @@ impl<'a> TransferState<'a> {
         }
     }
 
-    /// Watch the response headers (installed only when expectedsize > 0).
+    /// Watch the response headers (installed only when expectedsize > 0,
+    /// and for zchunk targets).
     fn header(&mut self, data: &[u8]) -> usize {
+        if let Some(download) = self.zck.as_mut() {
+            return if download.header_line(data) { data.len() } else { 0 };
+        }
         let total = data.len();
         let header = String::from_utf8_lossy(data);
         let header = header.trim_end_matches(['\r', '\n']);
@@ -448,6 +487,10 @@ struct Batch<'t, 'a> {
     persist_checksum_cache: bool,
     handles: HashMap<u64, HandleBatch>,
     targets: &'t mut Vec<Target<'a>>,
+    /// Zchunk files to reuse, per cache directory; each is walked once.
+    zck_sources: HashMap<String, SourceIndex>,
+    /// What servers are known to accept, by origin.
+    zck_limits: HashMap<String, zck::RangeLimits>,
     pending: VecDeque<usize>,
     running: Vec<Box<TransferState<'a>>>,
     multi: *mut CURLM,
@@ -475,6 +518,8 @@ impl<'t, 'a> Batch<'t, 'a> {
             t.resume_count = 0;
             t.phase = Phase::Waiting;
             t.cb_return_code = CbReturn::Ok;
+            t.zck = None;
+            t.zck_progress = (0.0, 0.0);
         }
 
         self.pending.extend(0..self.targets.len());
@@ -492,6 +537,9 @@ impl<'t, 'a> Batch<'t, 'a> {
                     }
                 }
                 let t = &mut self.targets[ts.target_idx];
+                if let Some(download) = &ts.zck {
+                    t.zck_progress = download.progress(0.0);
+                }
                 if let Some(cb) = t.spec.endcb.as_mut() {
                     let _ = cb(TransferStatus::Error, Some(&msg));
                 }
@@ -504,6 +552,7 @@ impl<'t, 'a> Batch<'t, 'a> {
         // successfully: fn-based targets whose download was unsuccessful
         // and whose file didn't pre-exist with content.
         for t in self.targets.iter_mut() {
+            t.zck = None;
             if t.phase != Phase::Finished && !t.spec.fn_.is_none() {
                 if !t.spec.resume || t.original_offset == 0 {
                     if let Some(fn_) = &t.spec.fn_ {
@@ -615,6 +664,10 @@ impl<'t, 'a> Batch<'t, 'a> {
 
     /// False means the target is still waiting for a suitable mirror to free up.
     fn try_start_target(&mut self, idx: usize) -> LrResult<bool> {
+        // What is on disk may be enough, whatever the state of the mirrors.
+        if self.targets[idx].spec.is_zchunk && !self.zck_needs_transfer(idx)? {
+            return Ok(true);
+        }
         let t = &self.targets[idx];
         let complete_url_in_path = t.spec.path.contains("://");
 
@@ -839,13 +892,34 @@ impl<'t, 'a> Batch<'t, 'a> {
             return Err(LrError::new(LrRc::Memory, "curl_easy_init() failed"));
         }
 
+        // Zchunk targets keep their file open and place their data themselves.
+        let mut zck = self.targets[idx].zck.take();
+        let zck_range = zck.as_mut().and_then(|download| {
+            let limits = (protocol == Protocol::Http).then(|| {
+                let known = self.zck_limits.get(url_origin(&full_url));
+                known.copied().unwrap_or_default()
+            });
+            download.begin(mirror_id.unwrap_or(u32::MAX), limits)
+        });
+
         // Open the target file (dup caller fd or create fn)
-        let (mut file, fd_based) = open_target_file(&self.targets[idx].spec)?;
+        let opened = match &zck {
+            Some(_) => Ok((None, false)),
+            None => open_target_file(&self.targets[idx].spec),
+        };
+        let (mut file, fd_based) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                unsafe { curl_easy_cleanup(easy) };
+                return Err(e);
+            }
+        };
         let raw_fd = file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
         // Resume detection: the whole block only runs when resume is
         // enabled for the target.
         let mut resume_flag = self.targets[idx].spec.resume
+            && zck.is_none()
             && self.targets[idx].resume_count < LR_DOWNLOADER_MAXIMAL_RESUME_COUNT;
         if self.targets[idx].spec.resume
             && self.targets[idx].resume_count >= LR_DOWNLOADER_MAXIMAL_RESUME_COUNT
@@ -919,8 +993,15 @@ impl<'t, 'a> Batch<'t, 'a> {
 
         let has_progress = self.targets[idx].spec.progresscb.is_some();
         let expectedsize = self.targets[idx].spec.expectedsize;
-        let byterangestart = self.targets[idx].spec.byterangestart;
-        let byterangeend = self.targets[idx].spec.byterangeend;
+        // A zchunk target is always the whole file.
+        let (byterangestart, byterangeend) = match &zck {
+            Some(_) => (0, 0),
+            None => {
+                let spec = &self.targets[idx].spec;
+                (spec.byterangestart, spec.byterangeend)
+            }
+        };
+        let is_zchunk = zck.is_some();
 
         // Build the transfer state box first: the callbacks need stable
         // addresses for errbuf/userdata pointers.
@@ -952,6 +1033,7 @@ impl<'t, 'a> Batch<'t, 'a> {
             header_interrupt_reason: None,
             progresscb: self.targets[idx].spec.progresscb.take(),
             cb_return_code: CbReturn::Ok,
+            zck,
         });
 
         unsafe {
@@ -972,7 +1054,12 @@ impl<'t, 'a> Batch<'t, 'a> {
                 debug_assert!(!self.targets[idx].spec.resume);
                 setopt_i64(easy, CURLOPT_RESUME_FROM_LARGE, byterangestart);
             }
-            if let Some(range) = &self.targets[idx].spec.range {
+            let range = if is_zchunk {
+                zck_range.as_ref()
+            } else {
+                self.targets[idx].spec.range.as_ref()
+            };
+            if let Some(range) = range {
                 setopt_str(easy, CURLOPT_RANGE, range);
             }
 
@@ -990,7 +1077,8 @@ impl<'t, 'a> Batch<'t, 'a> {
                 CURLOPT_WRITEDATA,
                 &mut *ts as *mut TransferState as *mut c_void,
             );
-            setopt_ptr(easy, CURLOPT_WRITEFUNCTION, write_cb as *mut c_void);
+            let write_fn = write_cb as *mut c_void;
+            setopt_ptr(easy, CURLOPT_WRITEFUNCTION, write_fn);
 
             if has_progress {
                 setopt_ptr(easy, CURLOPT_XFERINFOFUNCTION, xferinfo_cb as *mut c_void);
@@ -1001,7 +1089,12 @@ impl<'t, 'a> Batch<'t, 'a> {
                 );
                 setopt_long(easy, CURLOPT_NOPROGRESS, 0);
             }
-            if expectedsize > 0 {
+            if is_zchunk {
+                // A proxy's "200 Connection established" is no answer to a
+                // range request.
+                setopt_long(easy, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1);
+            }
+            if expectedsize > 0 || is_zchunk {
                 setopt_ptr(easy, CURLOPT_HEADERFUNCTION, header_cb as *mut c_void);
                 setopt_ptr(
                     easy,
@@ -1123,6 +1216,8 @@ impl<'t, 'a> Batch<'t, 'a> {
         let chk_ctx = ts.chk_ctx.take();
         let mut file = ts.file.take();
         let raw_fd = file.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
+        let mut zck = ts.zck.take();
+        let origin = url_origin(&ts.full_url).to_string();
 
         unsafe {
             curl_multi_remove_handle(self.multi, easy);
@@ -1136,37 +1231,35 @@ impl<'t, 'a> Batch<'t, 'a> {
         self.redistribute_speed(handle_id, -1);
 
         let mut transfer_err = transfer_err;
-        if transfer_err.is_none() {
+        // A zchunk target may need another transfer after a good one.
+        let mut unfinished = false;
+        if let Some(download) = &mut zck {
+            download.end(transfer_err.is_none());
+            if let Some(answer) = download.range_answer.take() {
+                self.zck_limits.entry(origin).or_default().learn(answer);
+            }
+            if transfer_err.is_none() {
+                match download.advance(self.zck_sources_for(idx)) {
+                    Ok(zck::Step::Fetch) => unfinished = true,
+                    Ok(zck::Step::Done) => {
+                        self.set_remote_filetime(handle_id, remote_filetime, download.raw_fd());
+                        transfer_err = self.finish_zck(download).err();
+                    }
+                    Err(failure) => {
+                        fatal = failure.fatal;
+                        transfer_err = Some(failure.error);
+                    }
+                }
+            }
+            self.targets[idx].zck_progress = download.progress(0.0);
+        } else if transfer_err.is_none() {
             if let Some(f) = &mut file {
                 let _ = f.flush();
                 remove_librepo_xattr(raw_fd);
                 clear_file_cache(f);
             }
             // Apply the final timestamp before publishing a cached digest.
-            if self
-                .handles
-                .get(&handle_id)
-                .map(|h| h.preservetime)
-                .unwrap_or(false)
-            {
-                if let Some(ft) = remote_filetime {
-                    if ft >= 0 && raw_fd >= 0 {
-                        let times = [
-                            libc::timeval {
-                                tv_sec: ft as libc::time_t,
-                                tv_usec: 0,
-                            },
-                            libc::timeval {
-                                tv_sec: ft as libc::time_t,
-                                tv_usec: 0,
-                            },
-                        ];
-                        unsafe {
-                            libc::futimes(raw_fd, times.as_ptr());
-                        }
-                    }
-                }
-            }
+            self.set_remote_filetime(handle_id, remote_filetime, raw_fd);
             transfer_err = self.verify_checksums(idx, file.as_ref(), chk_ctx).err();
         }
 
@@ -1184,14 +1277,14 @@ impl<'t, 'a> Batch<'t, 'a> {
                     }
                 }
                 let t = &mut self.targets[idx];
-                if !t.tried_mirrors.contains(&mid) {
+                if !unfinished && !t.tried_mirrors.contains(&mid) {
                     t.tried_mirrors.push(mid);
                 }
             }
         }
         // Every finished transfer counts, so mirror-less attempts count
         // toward num_of_tried_mirrors too.
-        if mirror_id.is_none() {
+        if mirror_id.is_none() && !unfinished {
             self.targets[idx].tried_mirrors.push(u32::MAX);
         }
 
@@ -1207,7 +1300,10 @@ impl<'t, 'a> Batch<'t, 'a> {
             self.targets[idx].cb_return_code = ts_cbrc;
         }
 
-        if success {
+        if success && !unfinished {
+            if zck.is_some() {
+                self.report_zck_total(idx);
+            }
             self.targets[idx].phase = Phase::Finished;
             let cb_rc = self.call_endcb(idx, TransferStatus::Successful, None);
             self.targets[idx].rcode = LrRc::Ok;
@@ -1228,6 +1324,12 @@ impl<'t, 'a> Batch<'t, 'a> {
                     "Interrupted by LR_CB_ERROR from end callback",
                 ));
             }
+        }
+
+        self.targets[idx].zck = zck;
+        if unfinished {
+            self.requeue(idx);
+            return Ok(());
         }
 
         if let Some(err) = transfer_err {
@@ -1286,7 +1388,6 @@ impl<'t, 'a> Batch<'t, 'a> {
                 };
 
             if can_retry {
-                self.targets[idx].phase = Phase::Waiting;
                 if !self.targets[idx].spec.is_zchunk {
                     let t = &mut self.targets[idx];
                     if t.spec.resume
@@ -1304,9 +1405,7 @@ impl<'t, 'a> Batch<'t, 'a> {
                         truncate_transfer_file(t)?;
                     }
                 }
-                // The old scan retried in original target order, before later targets.
-                let pos = self.pending.partition_point(|&next| next < idx);
-                self.pending.insert(pos, idx);
+                self.requeue(idx);
                 Ok(())
             } else {
                 self.targets[idx].phase = Phase::Failed;
@@ -1326,6 +1425,140 @@ impl<'t, 'a> Batch<'t, 'a> {
         }
     }
 
+    /// Queue another transfer for a target.
+    fn requeue(&mut self, idx: usize) {
+        self.targets[idx].phase = Phase::Waiting;
+        // The old scan retried in original target order, before later targets.
+        let pos = self.pending.partition_point(|&next| next < idx);
+        self.pending.insert(pos, idx);
+    }
+
+    /// Give the file the server's timestamp, when asked to and known.
+    fn set_remote_filetime(&self, handle_id: u64, remote_filetime: Option<i64>, raw_fd: RawFd) {
+        if !self.handles.get(&handle_id).is_some_and(|h| h.preservetime) || raw_fd < 0 {
+            return;
+        }
+        if let Some(ft) = remote_filetime.filter(|&ft| ft >= 0) {
+            let time = libc::timeval {
+                tv_sec: ft as libc::time_t,
+                tv_usec: 0,
+            };
+            unsafe {
+                libc::futimes(raw_fd, [time, time].as_ptr());
+            }
+        }
+    }
+
+    /// Work out what a zchunk target still needs.  False when that is
+    /// nothing, or when it cannot be downloaded at all: it is then over.
+    fn zck_needs_transfer(&mut self, idx: usize) -> LrResult<bool> {
+        let mut download = match self.targets[idx].zck.take() {
+            Some(download) => download,
+            None => {
+                let spec = &self.targets[idx].spec;
+                let (file, _) = open_target_file(spec)?;
+                let file = file.expect("a target file was opened");
+                let mut download = match zck::Download::new(spec, file) {
+                    Ok(download) => Box::new(download),
+                    Err(failure) => return self.fail_target(idx, failure.error).map(|()| false),
+                };
+                match download.prepare(self.zck_sources_for(idx)) {
+                    Ok(zck::Step::Fetch) => {}
+                    Ok(zck::Step::Done) => return self.complete_locally(idx, download),
+                    Err(failure) => return self.fail_target(idx, failure.error).map(|()| false),
+                }
+                download
+            }
+        };
+        match download.advance(self.zck_sources_for(idx)) {
+            Ok(zck::Step::Done) => return self.complete_locally(idx, download),
+            Err(failure) if failure.fatal => {
+                return self.fail_target(idx, failure.error).map(|()| false);
+            }
+            // Without a transfer to blame, an error only means that what was
+            // there is of no use.
+            Ok(zck::Step::Fetch) | Err(_) => {}
+        }
+        self.targets[idx].zck = Some(download);
+        Ok(true)
+    }
+
+    /// A zchunk target that needs no further transfer.
+    fn complete_locally(&mut self, idx: usize, mut download: Box<zck::Download>) -> LrResult<bool> {
+        if let Err(e) = self.finish_zck(&mut download) {
+            return self.fail_target(idx, e).map(|()| false);
+        }
+        self.targets[idx].zck_progress = download.progress(0.0);
+        if download.used_network() {
+            self.report_zck_total(idx);
+        }
+        self.targets[idx].phase = Phase::Finished;
+        self.targets[idx].rcode = LrRc::Ok;
+        self.targets[idx].err = None;
+        let msg = (!download.used_network()).then_some("Already downloaded");
+        if self.call_endcb(idx, TransferStatus::Successful, msg) == CbReturn::Error {
+            self.targets[idx].cb_return_code = CbReturn::Error;
+            return Err(LrError::new(
+                LrRc::CbInterrupted,
+                "Interrupted by LR_CB_ERROR from end callback",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// The last progress report of a finished target: its last transfer may
+    /// have ended without curl reporting the final bytes.
+    fn report_zck_total(&mut self, idx: usize) {
+        let t = &mut self.targets[idx];
+        if let Some(cb) = t.spec.progresscb.as_mut() {
+            if cb(t.zck_progress.0, t.zck_progress.1) == CbReturn::Error {
+                t.cb_return_code = CbReturn::Error;
+            }
+        }
+    }
+
+    fn finish_zck(&self, download: &mut zck::Download) -> LrResult<()> {
+        // An interrupted plain download may have left its mark.
+        remove_librepo_xattr(download.raw_fd());
+        download.finish(self.persist_checksum_cache)
+    }
+
+    /// Fail a target no mirror can help.
+    fn fail_target(&mut self, idx: usize, err: LrError) -> LrResult<()> {
+        self.targets[idx].phase = Phase::Failed;
+        let cb_rc = self.call_endcb(idx, TransferStatus::Error, Some(&err.msg));
+        self.targets[idx].rcode = err.code;
+        self.targets[idx].err = Some(format!("Download failed: {}", err.msg));
+        self.targets[idx].cb_return_code = cb_rc;
+        if self.failfast || cb_rc == CbReturn::Error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// The zchunk files under the target's cache directory, except those
+    /// this batch writes.
+    fn zck_sources_for(&mut self, idx: usize) -> Option<&mut SourceIndex> {
+        let cachedir = self.targets[idx].handle.as_ref()?.borrow().cachedir.clone()?;
+        if !self.zck_sources.contains_key(&cachedir) {
+            let mut index = SourceIndex::new(&cachedir);
+            for spec in self.targets.iter().map(|t| &t.spec) {
+                if spec.fd >= 0 {
+                    // Dropping the File must not close the caller's descriptor.
+                    let file = unsafe { std::fs::File::from_raw_fd(spec.fd) };
+                    let file = std::mem::ManuallyDrop::new(file);
+                    if let Ok(id) = FileId::of(&file) {
+                        index.exclude_id(id);
+                    }
+                } else if let Some(fn_) = &spec.fn_ {
+                    index.exclude(fn_);
+                }
+            }
+            self.zck_sources.insert(cachedir.clone(), index);
+        }
+        self.zck_sources.get_mut(&cachedir)
+    }
+
     /// Classify a finished transfer by its curl code and status.
     fn classify_finished(
         &self,
@@ -1338,7 +1571,16 @@ impl<'t, 'a> Batch<'t, 'a> {
         let ts = &self.running[pos];
         let effective_url = getinfo_str(easy, CURLINFO_EFFECTIVE_URL);
 
-        if curl_code == CURLE_OK {
+        let mut stopped = false;
+        if let Some(download) = &ts.zck {
+            if let Some(failure) = download.failure() {
+                *fatal = failure.fatal;
+                return Some(failure.error.clone());
+            }
+            stopped = download.stopped();
+        }
+
+        if curl_code == CURLE_OK || stopped {
             let code = getinfo_long(easy, CURLINFO_RESPONSE_CODE).unwrap_or(0);
             if code != 0 {
                 let ip = getinfo_str(easy, CURLINFO_PRIMARY_IP).unwrap_or_default();
@@ -1685,6 +1927,8 @@ pub fn download<'a>(
         persist_checksum_cache,
         handles,
         targets,
+        zck_sources: HashMap::new(),
+        zck_limits: HashMap::new(),
         pending: VecDeque::new(),
         running: Vec::new(),
         multi,
@@ -1697,6 +1941,13 @@ pub fn download<'a>(
     }
 
     result
+}
+
+/// `scheme://host:port` of a URL: what a server accepts holds for all of it.
+fn url_origin(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find('/').map_or(url.len(), |at| host + at);
+    &url[..end]
 }
 
 /// Unstable but deterministic mirror ids (FNV-1a of the URL).

@@ -54,8 +54,7 @@ pub enum LrRc {
     NotSet = 38,
     File = 39,
     KeyFile = 40,
-    /// Zchunk error (kept for ABI compatibility; librepo-rs has no zchunk
-    /// support built in).
+    /// Zchunk error.
     Zck = 41,
     /// Sentinel; the enum is open-ended, values >= this are unknown.
     UnknownError = 42,

@@ -18,6 +18,8 @@ quick-xml = { workspace = true }
 md-5 = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+librepo-zchunk = { path = "../librepo-zchunk" }
 
 [dev-dependencies]
+librepo-zchunk = { path = "../librepo-zchunk", features = ["test-util"] }
 tempfile = "3"

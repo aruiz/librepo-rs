@@ -27,9 +27,10 @@ pub mod url_substitution;
 pub mod util;
 pub mod xmlparser;
 pub mod yum;
+mod zck;
 
 #[cfg(test)]
 mod testhttp;
 
-/// Library version.
+/// The API version, as in version.h.
 pub const VERSION: &str = "1.22.1";
