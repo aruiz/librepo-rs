@@ -41,7 +41,7 @@ pub const XATTR_LIBREPRO_DOWNLOADINPROGRESS: &str = "user.librepo.downloadinprog
 pub enum TransferStatus {
     Successful = 0,
     AlreadyExists = 1,
-    Error = 3,
+    Error = 2,
 }
 
 /// Global interrupt flag (`lr_interrupt`); the ABI signal handler sets it.
