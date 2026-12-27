@@ -16,6 +16,7 @@
 //! open-element stack and depth counters and dispatches to the parser's
 //! `on_start`/`on_end` handlers.
 
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
@@ -161,7 +162,8 @@ pub(crate) fn parse_error(input: &str, pos: usize, detail: &str) -> LrError {
 pub(crate) fn attr(e: &BytesStart, name: &str) -> Option<String> {
     e.attributes().find_map(|a| match a {
         Ok(a) if a.key.as_ref() == name.as_bytes() => {
-            Some(String::from_utf8_lossy(&a.value).into_owned())
+            let raw = || String::from_utf8_lossy(&a.value).into_owned();
+            Some(a.unescape_value().map_or_else(|_| raw(), |v| v.into_owned()))
         }
         _ => None,
     })
@@ -235,7 +237,24 @@ pub(crate) fn parse_xml<S: XmlDocState>(
                 }
             }
             Event::Eof => break,
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) | Event::GeneralRef(_) => {}
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::DocType(_) => {}
+            // `&amp;` and the like in text
+            Event::GeneralRef(ref r) => {
+                if st.wants_content() {
+                    let unknown = || {
+                        let name = String::from_utf8_lossy(r);
+                        parse_error(input, reader.buffer_position() as usize, &format!("Unknown entity \"{name}\""))
+                    };
+                    match r.resolve_char_ref() {
+                        Ok(Some(c)) => st.add_text(c.encode_utf8(&mut [0; 4])),
+                        Ok(None) => {
+                            let name = std::str::from_utf8(r).map_err(|_| unknown())?;
+                            st.add_text(resolve_predefined_entity(name).ok_or_else(unknown)?);
+                        }
+                        Err(_) => return Err(unknown()),
+                    }
+                }
+            }
         }
     }
 
