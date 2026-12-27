@@ -18,6 +18,7 @@ jobs:
   # Stop early if the tag and the source disagree on the version.
   version:
     runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
     steps:
       - uses: actions/checkout@v7
       - run: |
@@ -31,13 +32,18 @@ jobs:
   release:
     needs: [version, test]
     runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
     permissions:
       contents: write
     steps:
+      # Without git, checkout downloads the files but no repository.
+      - run: dnf -y -q install git-core gh
       - uses: actions/checkout@v7
       - name: Create the source tarball
         run: |
           name="librepo-rs-${GITHUB_REF_NAME#v}"
+          # The checkout belongs to another user than the container's.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git archive --prefix="$name/" -o "$name.tar.gz" "$GITHUB_SHA"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Publish the release
