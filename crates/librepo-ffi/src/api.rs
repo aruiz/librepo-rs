@@ -514,7 +514,7 @@ pub enum LrHandleInfoOption {
     LRI_SSLVERIFYPEER = 22,
     /// `long *`: see `LRO_SSLVERIFYHOST`.
     LRI_SSLVERIFYHOST = 23,
-    /// `long *`: see `LRO_IPRESOLVE`.
+    /// `LrIpResolveType *`: see `LRO_IPRESOLVE`.
     LRI_IPRESOLVE = 24,
     /// `long *`: see `LRO_ALLOWEDMIRRORFAILURES`.
     LRI_ALLOWEDMIRRORFAILURES = 25,
@@ -538,9 +538,9 @@ pub enum LrHandleInfoOption {
     LRI_LOWSPEEDTIME = 34,
     /// `long *`: see `LRO_LOWSPEEDLIMIT`.
     LRI_LOWSPEEDLIMIT = 35,
-    /// `long *`: see `LRO_HTTPAUTHMETHODS`.
+    /// `LrAuth *`: see `LRO_HTTPAUTHMETHODS`.
     LRI_HTTPAUTHMETHODS = 36,
-    /// `long *`: see `LRO_PROXYAUTHMETHODS`.
+    /// `LrAuth *`: see `LRO_PROXYAUTHMETHODS`.
     LRI_PROXYAUTHMETHODS = 37,
     /// `long *`: see `LRO_FTPUSEEPSV`.
     LRI_FTPUSEEPSV = 38,
@@ -564,7 +564,8 @@ pub enum LrHandleInfoOption {
     LRI_SENTINEL = 47,
 }
 
-/// Keys of a .repo section, with the type of their value.
+/// Keys of a .repo section, with the type of their value. A `gboolean` is
+/// set as such, but read into a `long`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LrYumRepoConfOption {
@@ -612,13 +613,13 @@ pub enum LrYumRepoConfOption {
     LR_YRC_BANDWIDTH = 20,
     /// `const char *`: `throttle`.
     LR_YRC_THROTTLE = 21,
-    /// `long`: `ip_resolve`.
+    /// `LrIpResolveType`: `ip_resolve`.
     LR_YRC_IP_RESOLVE = 22,
     /// `gint64`: `metadata_expire`.
     LR_YRC_METADATA_EXPIRE = 23,
-    /// `long`: `cost`.
+    /// `int`: `cost`.
     LR_YRC_COST = 24,
-    /// `long`: `priority`.
+    /// `int`: `priority`.
     LR_YRC_PRIORITY = 25,
     /// `const char *`: `sslcacert`.
     LR_YRC_SSLCACERT = 26,
