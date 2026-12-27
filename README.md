@@ -5,8 +5,9 @@ Rust. librepo is the library DNF uses to download repository metadata and
 packages. This one builds a `librepo.so.0` you can swap in for the
 original.
 
-It has been tried with DNF 4.14 on
-Rocky Linux 9.
+It has been tried with dnf5 on
+Fedora 45 and DNF 4.14 on Rocky Linux 9. It's still young, so try it in a
+container first.
 
 ## Building
 
@@ -20,6 +21,29 @@ cargo test
 ```
 
 `meson install -C build` installs the library, headers and `librepo.pc`.
+
+## Performance
+
+Compared with librepo 1.22.1 on Fedora 45, on one laptop:
+
+| | librepo | librepo-rs |
+|---|---|---|
+| Download 256 MB over local HTTP, with checksum | 0.70 s | 0.53 s |
+| Parse a repomd.xml with 500 records | 2.0 ms | 1.6 ms |
+| Refresh day-old Fedora updates metadata* | 0.52 s | 0.34 s |
+
+\* Over an emulated 100 Mbit/s link. On a real network, most of the time
+goes to the network and you won't notice much.
+
+The library is bigger, though: about 980 KB against 230 KB.
+
+## Differences
+
+- zchunk is built in, so libzck isn't needed. The `lr_zck_*` functions
+  are missing, since they use libzck types.
+- Repositories that haven't changed in 30 days are fetched as plain files
+  instead of zchunk, because those are smaller.
+- Signatures are checked by running `gpg`.
 
 ## License
 
