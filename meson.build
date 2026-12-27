@@ -6,7 +6,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 project('librepo', 'c',
-  version: '0.1.0',
+  version: '0.1.1',
   license: 'MPL-2.0',
   meson_version: '>= 1.0.0')
 
