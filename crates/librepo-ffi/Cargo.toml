@@ -16,11 +16,10 @@ description = "C ABI (GLib-flavored) wrapper around librepo-core, API/ABI compat
 name = "repo"
 # librepo.so.0 is linked from the staticlib by hand, for the distribution
 # (build-aux/meson-dist.py) and for the ABI tests: rustc's cdylib doesn't
-# export the variadic functions, which are in the C shim.  It is only here
-# because cargo then gives the staticlib a name without a hash, which the
-# tests can find.  Cargo applies LTO only to libraries without an rlib crate
-# type, so the distribution build asks for the staticlib alone.
-crate-type = ["cdylib", "rlib", "staticlib"]
+# export the variadic functions, which are in the C shim.  Cargo applies LTO
+# only to libraries without an rlib crate type, so the distribution build
+# asks for the staticlib alone.
+crate-type = ["rlib", "staticlib"]
 
 [build-dependencies]
 cbindgen = { version = "0.29", default-features = false }

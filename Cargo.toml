@@ -36,8 +36,7 @@ sha2 = "0.10"
 # - debug: full DWARF, so the dist build can ship symbols separately
 #   (build-aux/meson-dist.py extracts them into a companion .debug file via
 #   objcopy).  Whatever level is set here, the shipped artifacts stay
-#   stripped: cargo's `strip = true` below fully strips the cdylib,
-#   and the dist script strips librepo.so.0 itself after extracting.
+#   stripped: the dist script strips librepo.so.0 after extracting.
 #   The level only changes the companion's size (7 MB with
 #   "line-tables-only", 11 MB with 2), not the library.
 # - panic stays "unwind" on purpose: the curl-callback trampolines

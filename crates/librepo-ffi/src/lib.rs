@@ -31,7 +31,7 @@ use std::sync::Once;
 pub static LIBREPO_INIT: Once = Once::new();
 
 // ---------------------------------------------------------------------------
-// Keep the C shim (shim.c) alive in the cdylib: referencing one symbol
+// Keep the C shim (shim.c) alive in the library: referencing one symbol
 // from the shim object pulls the whole archive member (all variadic
 // entry points) into the link.
 // ---------------------------------------------------------------------------

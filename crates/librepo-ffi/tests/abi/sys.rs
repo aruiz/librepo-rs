@@ -49,14 +49,30 @@ fn library() -> &'static Library {
         // The library of the same build, linked the way the installed one is.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("librepo.so");
-        link_archive(&cargo_artifact("librepo.a"), &path);
+        link_archive(&build_archive(), &path);
         Library::open(&path)
     })
 }
 
-/// A file that cargo puts next to the test binary.
-pub fn cargo_artifact(name: &str) -> PathBuf {
-    std::env::current_exe().unwrap().with_file_name(name)
+/// Has cargo build librepo.a, or find the one it built for the tests, and
+/// tell where it is.  That depends on the version of cargo.
+fn build_archive() -> PathBuf {
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo
+        .args(["build", "--lib", "--message-format=json-render-diagnostics", "--manifest-path"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_dir);
+    if !cfg!(debug_assertions) {
+        cargo.arg("--release");
+    }
+    let output = cargo.output().expect("cannot run cargo");
+    let messages = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "cannot build librepo.a: {errors}");
+    let archive = messages.split('"').find(|part| part.ends_with("/librepo.a"));
+    archive.expect("cargo built no librepo.a").into()
 }
 
 fn link_archive(archive: &Path, output: &Path) {
