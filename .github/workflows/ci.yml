@@ -1,0 +1,41 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # release.yml runs the same tests before publishing.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      - run: dnf -y -q install rust cargo gcc gnupg2 glib2-devel pkgconf-pkg-config
+      - uses: actions/checkout@v7
+      - run: cargo test
+
+  # The librepo.so.0 that would be installed.
+  library:
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    steps:
+      - run: >-
+          dnf -y -q install rust cargo gcc gnupg2 glib2-devel
+          pkgconf-pkg-config meson ninja-build binutils python3
+      - uses: actions/checkout@v7
+      - run: meson setup build -Ddocs=disabled
+      - run: meson compile -C build
+      # dnf links against this soname.
+      - run: 'readelf -d build/librepo.so.0 | grep -F "Library soname: [librepo.so.0]"'

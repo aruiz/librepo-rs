@@ -1,0 +1,49 @@
+# Copyright (C) 2026 Alberto Ruiz <aruiz@redhat.com>
+# Copyright (C) 2026 Red Hat, LLC
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  # Stop early if the tag and the source disagree on the version.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -Fx "version = \"$version\"" Cargo.toml
+          grep -Fx "  version: '$version'," meson.build
+
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create the source tarball
+        run: |
+          name="librepo-rs-${GITHUB_REF_NAME#v}"
+          git archive --prefix="$name/" -o "$name.tar.gz" "$GITHUB_SHA"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          --title "librepo-rs ${GITHUB_REF_NAME#v}"
+          librepo-rs-*.tar.gz librepo-rs-*.tar.gz.sha256
