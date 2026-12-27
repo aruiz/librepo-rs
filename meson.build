@@ -6,9 +6,13 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 project('librepo', 'c',
-  version: '1.22.1',
+  version: '0.1.0',
   license: 'MPL-2.0',
   meson_version: '>= 1.0.0')
+
+# The API version, as in version.h.  Consumers check this one through
+# pkg-config, not the project's own.
+api_version = '1.22.1'
 
 cc = meson.get_compiler('c')
 glib_dep = dependency('glib-2.0')
@@ -110,7 +114,7 @@ pc_data = configuration_data()
 pc_data.set('prefix', get_option('prefix'))
 pc_data.set('libdir', get_option('prefix') / get_option('libdir'))
 pc_data.set('includedir', get_option('prefix') / get_option('includedir'))
-pc_data.set('version', meson.project_version())
+pc_data.set('version', api_version)
 configure_file(
   input: 'librepo.pc',
   output: 'librepo.pc',
@@ -127,7 +131,7 @@ doxygen = find_program('doxygen', required: get_option('docs'))
 
 if doxygen.found()
   doxy_data = configuration_data()
-  doxy_data.set('version', meson.project_version())
+  doxy_data.set('version', api_version)
   doxy_data.set('srcdir', meson.project_source_root())
   doxy_data.set('builddir', meson.current_build_dir())
   doxyfile = configure_file(

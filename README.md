@@ -44,6 +44,8 @@ The library is bigger, though: about 980 KB against 230 KB.
 - Repositories that haven't changed in 30 days are fetched as plain files
   instead of zchunk, because those are smaller.
 - Signatures are checked by running `gpg`.
+- `version.h` and `librepo.pc` say 1.22.1, the librepo version this
+  matches. Our own releases are numbered separately.
 
 ## License
 
