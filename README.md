@@ -49,7 +49,8 @@ The library is bigger, though: about 980 KB against 230 KB.
 
 ## License
 
-MPL 2.0, see `COPYING`.
+MPL 2.0, see `COPYING`. That includes the C headers, which are generated
+from the Rust code.
 
 Parts of this were ported from librepo, by Tomas Mlcoch, Jonathan Dieter
 and others. `librepo-zchunk` follows libzck, by Jonathan Dieter; its

@@ -12,9 +12,8 @@ OUTPUT_DIRECTORY       = @builddir@
 OPTIMIZE_OUTPUT_FOR_C  = YES
 EXTRACT_ALL            = NO
 
-INPUT                  = @srcdir@/include/librepo
-FILE_PATTERNS          = *.h
-RECURSIVE              = NO
+# Generated with the library.
+INPUT                  = @builddir@/librepo.h
 INPUT_ENCODING         = UTF-8
 
 ENABLE_PREPROCESSING   = YES

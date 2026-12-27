@@ -40,8 +40,10 @@ fn package_domain() -> glib_ffi::GQuark {
 #[no_mangle]
 pub static mut lr_interrupt: libc::c_int = 0;
 
+/// Signal handler that makes running downloads stop.
 #[no_mangle]
-pub extern "C" fn lr_sigint_handler(_sig: c_int) {
+pub extern "C" fn lr_sigint_handler(sig: c_int) {
+    let _ = sig;
     unsafe {
         lr_interrupt = 1;
     }
@@ -52,6 +54,8 @@ pub extern "C" fn lr_sigint_handler(_sig: c_int) {
 // LrDownloadTarget lifecycle
 // ---------------------------------------------------------------------------
 
+/// Create a download target. The strings are copied; the target takes over
+/// `possiblechecksums`, a list of `LrDownloadTargetChecksum`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_downloadtarget_new(
     handle: *mut LrHandle,
@@ -103,6 +107,7 @@ pub unsafe extern "C" fn lr_downloadtarget_new(
     }
 }
 
+/// Clear the outcome, to download the target again.
 #[no_mangle]
 pub unsafe extern "C" fn lr_downloadtarget_reset(target: *mut LrDownloadTarget) {
     if target.is_null() {
@@ -116,6 +121,7 @@ pub unsafe extern "C" fn lr_downloadtarget_reset(target: *mut LrDownloadTarget) 
     }
 }
 
+/// Free a download target.
 #[no_mangle]
 pub unsafe extern "C" fn lr_downloadtarget_free(target: *mut LrDownloadTarget) {
     if target.is_null() {
@@ -397,6 +403,8 @@ unsafe fn download_impl(
     }
 }
 
+/// Download a list of `LrDownloadTarget`. With `failfast`, stop at the
+/// first failure.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download(
     targets: *mut GSList,
@@ -406,6 +414,7 @@ pub unsafe extern "C" fn lr_download(
     unsafe { download_impl(targets, failfast, true, err) }
 }
 
+/// Download one target.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_target(
     target: *mut LrDownloadTarget,
@@ -420,6 +429,7 @@ pub unsafe extern "C" fn lr_download_target(
     rc
 }
 
+/// Download a URL into a file descriptor, and rewind it.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_url(
     handle: *mut LrHandle,
@@ -445,6 +455,8 @@ struct Shared {
     slots: Vec<std::cell::RefCell<(f64, f64)>>,
 }
 
+/// Like `lr_download()`, with the progress of all targets added up for one
+/// callback.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_single_cb(
     targets: *mut GSList,
@@ -599,12 +611,14 @@ unsafe fn packagetarget_new_impl(
     })
 }
 
+/// Create a package target. The strings are copied. `dest` is a directory
+/// or a file; NULL means the working directory.
 #[no_mangle]
 pub unsafe extern "C" fn lr_packagetarget_new(
     handle: *mut LrHandle,
     relative_url: *const c_char,
     dest: *const c_char,
-    checksum_type: c_int,
+    checksum_type: crate::raw::LrChecksumType,
     checksum: *const c_char,
     expectedsize: i64,
     base_url: *const c_char,
@@ -621,12 +635,13 @@ pub unsafe extern "C" fn lr_packagetarget_new(
     }
 }
 
+/// Like `lr_packagetarget_new()`, with end and mirror failure callbacks.
 #[no_mangle]
 pub unsafe extern "C" fn lr_packagetarget_new_v2(
     handle: *mut LrHandle,
     relative_url: *const c_char,
     dest: *const c_char,
-    checksum_type: c_int,
+    checksum_type: crate::raw::LrChecksumType,
     checksum: *const c_char,
     expectedsize: i64,
     base_url: *const c_char,
@@ -645,12 +660,14 @@ pub unsafe extern "C" fn lr_packagetarget_new_v2(
     }
 }
 
+/// Like `lr_packagetarget_new_v2()`, for a range of bytes. 0 leaves an end
+/// of the range open.
 #[no_mangle]
 pub unsafe extern "C" fn lr_packagetarget_new_v3(
     handle: *mut LrHandle,
     relative_url: *const c_char,
     dest: *const c_char,
-    checksum_type: c_int,
+    checksum_type: crate::raw::LrChecksumType,
     checksum: *const c_char,
     expectedsize: i64,
     base_url: *const c_char,
@@ -671,6 +688,7 @@ pub unsafe extern "C" fn lr_packagetarget_new_v3(
     }
 }
 
+/// Free a package target.
 #[no_mangle]
 pub unsafe extern "C" fn lr_packagetarget_free(target: *mut LrPackageTarget) {
     if target.is_null() {
@@ -779,10 +797,12 @@ unsafe fn package_already_downloaded(
     }
 }
 
+/// Download a list of `LrPackageTarget`. The outcome of each is in its
+/// `err`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_packages(
     targets: *mut GSList,
-    flags: c_int,
+    flags: crate::raw::LrPackageDownloadFlag,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
     let failfast = flags & 1 != 0; // LR_PACKAGEDOWNLOAD_FAILFAST
@@ -918,10 +938,13 @@ pub unsafe extern "C" fn lr_download_packages(
     })
 }
 
+/// Check whether the packages of a list of `LrPackageTarget` are there and
+/// match their checksums. The outcome of each is in its `err`.
 #[no_mangle]
+#[allow(unused_variables)]
 pub unsafe extern "C" fn lr_check_packages(
     targets: *mut GSList,
-    _flags: c_int,
+    flags: crate::raw::LrPackageCheckFlag,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
     guard_bool(err, package_domain(), || {
@@ -965,12 +988,13 @@ unsafe fn check_package_target(t: &mut LrPackageTarget) {
     }
 }
 
+/// Download one package.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_package(
     handle: *mut LrHandle,
     relative_url: *const c_char,
     dest: *const c_char,
-    checksum_type: c_int,
+    checksum_type: crate::raw::LrChecksumType,
     checksum: *const c_char,
     expectedsize: i64,
     base_url: *const c_char,
@@ -1007,17 +1031,12 @@ pub unsafe extern "C" fn lr_download_package(
 use crate::handle_ffi::{lr_yum_repo_free, lr_yum_repo_init};
 use crate::parsers_ffi::{lr_yum_repomd_free, lr_yum_repomd_init};
 use crate::targets::{
-    GList, LrYumDistroTag, LrYumRepo, LrYumRepoMd, LrYumRepoMdRecord, LrYumRepoPath,
+    LrYumDistroTag, LrYumRepo, LrYumRepoMd, LrYumRepoMdRecord, LrYumRepoPath,
 };
 use librepo_core::handle::{Handle, LR_CHECK_GPG};
 use librepo_core::repomd::{RepoMd, RepoMdRecord};
 use librepo_core::yum::{RecordCount, ResultObj, YumRepo, YumRepoPath};
 use std::ptr;
-
-extern "C" {
-    fn g_list_append(list: *mut GList, data: *mut c_void) -> *mut GList;
-    fn g_list_free_full(list: *mut GList, free_func: Option<unsafe extern "C" fn(*mut c_void)>);
-}
 
 // Standalone metadata views must be compatible with the public yum free
 // functions. LrResult's lazy views instead borrow its shared string chunk.
@@ -1312,13 +1331,15 @@ unsafe fn publish_metadata_update(repo: *mut LrYumRepo, paths: &[YumRepoPath]) {
     }
 }
 
+/// Create a metadata target for `lr_download_metadata()`.
 #[no_mangle]
+#[allow(unused_variables)]
 pub unsafe extern "C" fn lr_metadatatarget_new(
     handle: *mut LrHandle,
     repo: *mut crate::targets::LrYumRepo,
     repomd: *mut crate::targets::LrYumRepoMd,
     cbdata: *mut c_void,
-    _err: *mut *mut GError,
+    err: *mut *mut GError,
 ) -> *mut LrMetadataTarget {
     unsafe {
         let chunk = glib_ffi::g_string_chunk_new(0);
@@ -1343,6 +1364,8 @@ pub unsafe extern "C" fn lr_metadatatarget_new(
     }
 }
 
+/// Like `lr_metadatatarget_new()`, with callbacks and a gpg home directory
+/// of its own.
 #[no_mangle]
 pub unsafe extern "C" fn lr_metadatatarget_new2(
     handle: *mut LrHandle,
@@ -1373,13 +1396,14 @@ pub unsafe extern "C" fn lr_metadatatarget_new2(
     t
 }
 
+/// Free a metadata target.
 #[no_mangle]
 pub unsafe extern "C" fn lr_metadatatarget_free(target: *mut LrMetadataTarget) {
     if target.is_null() {
         return;
     }
     unsafe {
-        g_list_free_full((*target).err, Some(glib_ffi::g_free));
+        glib_ffi::g_list_free_full((*target).err, Some(glib_ffi::g_free));
         lr_yum_repo_free((*target).repo);
         lr_yum_repomd_free((*target).repomd);
         if !(*target).chunk.is_null() {
@@ -1418,7 +1442,7 @@ unsafe fn finish_metadata_target(
             }
             Err(mut e) => {
                 let message = glib_ffi::strdup_rust(&e.msg);
-                (*mt).err = g_list_append((*mt).err, message.cast());
+                (*mt).err = glib_ffi::g_list_append((*mt).err, message.cast());
                 if progress_error && matches!(e.code, LrRc::Curl | LrRc::CbInterrupted) {
                     // A progress LR_CB_ERROR aborts the batch, but the
                     // public downloader reports the curl callback error.
@@ -1488,6 +1512,8 @@ unsafe fn sequential_metadata_target(
     }
 }
 
+/// Download the metadata of several repositories in parallel. `targets` is
+/// a list of `LrMetadataTarget`; the errors of each are in its `err`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_download_metadata(
     targets: *mut GSList,

@@ -24,6 +24,8 @@ use crate::targets::{
 // gpg.h
 // ---------------------------------------------------------------------------
 
+/// Verify the detached signature of an open file with the keys in
+/// `home_dir`, or in the default gpg home if NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_check_signature_fd(
     signature_fd: c_int,
@@ -39,6 +41,7 @@ pub unsafe extern "C" fn lr_gpg_check_signature_fd(
     })
 }
 
+/// Verify the detached signature of a file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_check_signature(
     signature_fn: *const c_char,
@@ -56,6 +59,7 @@ pub unsafe extern "C" fn lr_gpg_check_signature(
     })
 }
 
+/// Import a key from memory.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_import_key_from_memory(
     key: *const c_char,
@@ -70,6 +74,7 @@ pub unsafe extern "C" fn lr_gpg_import_key_from_memory(
     })
 }
 
+/// Import a key from an open file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_import_key_from_fd(
     key_fd: c_int,
@@ -83,6 +88,7 @@ pub unsafe extern "C" fn lr_gpg_import_key_from_fd(
     })
 }
 
+/// Import a key from a file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_import_key(
     key_fn: *const c_char,
@@ -95,6 +101,8 @@ pub unsafe extern "C" fn lr_gpg_import_key(
     })
 }
 
+/// List the keys in `home_dir`. With `export_keys`, also export them in
+/// ASCII armor. Free with `lr_gpg_keys_free()`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_list_keys(
     export_keys: glib_ffi::gboolean,
@@ -150,6 +158,7 @@ pub unsafe extern "C" fn lr_gpg_list_keys(
     })
 }
 
+/// The next key of a list, or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_key_get_next(key: *const LrGpgKey) -> *const LrGpgKey {
     if key.is_null() || (*key).has_next == 0 {
@@ -158,14 +167,16 @@ pub unsafe extern "C" fn lr_gpg_key_get_next(key: *const LrGpgKey) -> *const LrG
     unsafe { key.add(1) }
 }
 
+/// The user IDs of a key, ending with NULL.
 #[no_mangle]
-pub unsafe extern "C" fn lr_gpg_key_get_userids(key: *const LrGpgKey) -> *mut *mut c_char {
+pub unsafe extern "C" fn lr_gpg_key_get_userids(key: *const LrGpgKey) -> *const *mut c_char {
     if key.is_null() {
         return std::ptr::null_mut();
     }
     unsafe { (*key).uids }
 }
 
+/// The key in ASCII armor, or NULL if it was not exported.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_key_get_raw_key(key: *const LrGpgKey) -> *const c_char {
     if key.is_null() {
@@ -174,6 +185,7 @@ pub unsafe extern "C" fn lr_gpg_key_get_raw_key(key: *const LrGpgKey) -> *const 
     unsafe { (*key).raw_key }
 }
 
+/// The subkeys of a key, the primary key first.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_key_get_subkeys(key: *const LrGpgKey) -> *const LrGpgSubkey {
     if key.is_null() {
@@ -212,6 +224,7 @@ unsafe fn free_gpg_subkey_array(arr: *mut LrGpgSubkey) {
     }
 }
 
+/// Free a list of keys.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_keys_free(key_array: *mut LrGpgKey) {
     if key_array.is_null() {
@@ -241,6 +254,7 @@ pub unsafe extern "C" fn lr_gpg_keys_free(key_array: *mut LrGpgKey) {
     }
 }
 
+/// The next subkey of a list, or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_subkey_get_next(subkey: *const LrGpgSubkey) -> *const LrGpgSubkey {
     if subkey.is_null() || (*subkey).has_next == 0 {
@@ -249,6 +263,7 @@ pub unsafe extern "C" fn lr_gpg_subkey_get_next(subkey: *const LrGpgSubkey) -> *
     unsafe { subkey.add(1) }
 }
 
+/// The ID of a subkey.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_subkey_get_id(subkey: *const LrGpgSubkey) -> *const c_char {
     if subkey.is_null() {
@@ -257,6 +272,7 @@ pub unsafe extern "C" fn lr_gpg_subkey_get_id(subkey: *const LrGpgSubkey) -> *co
     unsafe { (*subkey).id }
 }
 
+/// The fingerprint of a subkey.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_subkey_get_fingerprint(subkey: *const LrGpgSubkey) -> *const c_char {
     if subkey.is_null() {
@@ -265,14 +281,16 @@ pub unsafe extern "C" fn lr_gpg_subkey_get_fingerprint(subkey: *const LrGpgSubke
     unsafe { (*subkey).fingerprint }
 }
 
+/// When a subkey was created, as a Unix time.
 #[no_mangle]
-pub unsafe extern "C" fn lr_gpg_subkey_get_timestamp(subkey: *const LrGpgSubkey) -> i64 {
+pub unsafe extern "C" fn lr_gpg_subkey_get_timestamp(subkey: *const LrGpgSubkey) -> std::ffi::c_long {
     if subkey.is_null() {
         return -1;
     }
     unsafe { (*subkey).timestamp }
 }
 
+/// Whether a subkey can sign.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gpg_subkey_get_can_sign(subkey: *const LrGpgSubkey) -> glib_ffi::gboolean {
     if subkey.is_null() {
@@ -285,6 +303,7 @@ pub unsafe extern "C" fn lr_gpg_subkey_get_can_sign(subkey: *const LrGpgSubkey) 
 // fastestmirror.h
 // ---------------------------------------------------------------------------
 
+/// Free an entry.
 #[no_mangle]
 pub unsafe extern "C" fn lr_lrfastestmirror_free(mirror: *mut LrFastestMirror) {
     if mirror.is_null() {
@@ -327,6 +346,7 @@ unsafe fn fm_cb_wrap(
     }))
 }
 
+/// Sort a list of mirror URLs by connection time, in place.
 #[no_mangle]
 pub unsafe extern "C" fn lr_fastestmirror(
     handle: *mut LrHandle,
@@ -375,6 +395,8 @@ pub unsafe extern "C" fn lr_fastestmirror(
     })
 }
 
+/// Probe a list of mirror URLs. `outlist` gets a list of `LrFastestMirror`,
+/// the fastest first.
 #[no_mangle]
 pub unsafe extern "C" fn lr_fastestmirror_detailed(
     handle: *mut LrHandle,
@@ -788,6 +810,7 @@ pub unsafe extern "C" fn rust_lr_yum_repoconf_setopt_ipresolve(
 // repoconf.h
 // ---------------------------------------------------------------------------
 
+/// Create an empty set of repository configurations.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_init() -> *mut LrYumRepoConfsState {
     let state = Box::new(LrYumRepoConfsState {
@@ -797,6 +820,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_init() -> *mut LrYumRepoConfsState {
     Box::into_raw(state)
 }
 
+/// Free a set of repository configurations.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_free(confs: *mut LrYumRepoConfsState) {
     if confs.is_null() {
@@ -811,10 +835,12 @@ pub unsafe extern "C" fn lr_yum_repoconfs_free(confs: *mut LrYumRepoConfsState) 
     }
 }
 
+/// The configurations as a list of `LrYumRepoConf`. The set owns it.
 #[no_mangle]
+#[allow(unused_variables)]
 pub unsafe extern "C" fn lr_yum_repoconfs_get_list(
     confs: *mut LrYumRepoConfsState,
-    _err: *mut *mut GError,
+    err: *mut *mut GError,
 ) -> *mut GSList {
     if confs.is_null() {
         return std::ptr::null_mut();
@@ -838,11 +864,12 @@ pub unsafe extern "C" fn lr_yum_repoconfs_get_list(
     }
 }
 
+/// Add a file with an empty section for each ID.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_add_empty_conf(
     confs: *mut LrYumRepoConfsState,
     filename: *const c_char,
-    ids: *const *const c_char,
+    ids: *mut *const c_char,
     err: *mut *mut GError,
 ) -> glib_ffi::gboolean {
     let domain = rcodes_ffi::lr_repoconf_error_quark();
@@ -859,6 +886,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_add_empty_conf(
     })
 }
 
+/// Add the repositories of a .repo file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_parse(
     confs: *mut LrYumRepoConfsState,
@@ -877,6 +905,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_parse(
     })
 }
 
+/// Add the repositories of every .repo file in a directory.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_load_dir(
     confs: *mut LrYumRepoConfsState,
@@ -895,6 +924,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_load_dir(
     })
 }
 
+/// Save every changed file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconfs_save(
     confs: *mut LrYumRepoConfsState,
@@ -912,6 +942,7 @@ pub unsafe extern "C" fn lr_yum_repoconfs_save(
     })
 }
 
+/// Save the file of one repository, if it changed.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repoconf_save(
     repoconf: *mut LrYumRepoConfState,
@@ -933,6 +964,7 @@ pub unsafe extern "C" fn lr_yum_repoconf_save(
 // repoutil_yum.h
 // ---------------------------------------------------------------------------
 
+/// Check that a local repository is complete and its checksums match.
 #[no_mangle]
 pub unsafe extern "C" fn lr_repoutil_yum_check_repo(
     path: *const c_char,
@@ -991,6 +1023,7 @@ fn check_repo(path: &str) -> librepo_core::rcodes::LrResult<()> {
     Ok(())
 }
 
+/// Parse the repomd.xml of a local repository.
 #[no_mangle]
 pub unsafe extern "C" fn lr_repoutil_yum_parse_repomd(
     path: *const c_char,
@@ -1029,6 +1062,8 @@ impl RawFdForFfi for std::fs::File {
     }
 }
 
+/// Seconds since repomd.xml was last modified, or a negative number on
+/// error.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_get_age(result: *mut crate::targets::LrResultState) -> f64 {
     if result.is_null() {

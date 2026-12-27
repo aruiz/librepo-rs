@@ -35,6 +35,13 @@ pub struct GError {
 }
 
 #[repr(C)]
+pub struct GList {
+    pub data: *mut c_void,
+    pub next: *mut GList,
+    pub prev: *mut GList,
+}
+
+#[repr(C)]
 pub struct GSList {
     pub data: *mut c_void,
     pub next: *mut GSList,
@@ -124,6 +131,8 @@ pub const G_REGEX_OPTIMIZE: i32 = 1 << 13; // renamed from G_REGEX_OPTIMIZE in n
 pub const G_REGEX_MATCH_DEFAULT: i32 = 0;
 
 extern "C" {
+    pub fn g_list_append(list: *mut GList, data: *mut c_void) -> *mut GList;
+    pub fn g_list_free_full(list: *mut GList, free_func: Option<unsafe extern "C" fn(*mut c_void)>);
     // Errors
     pub fn g_error_new_literal(domain: GQuark, code: gint, message: *const std::ffi::c_char) -> *mut GError;
     pub fn g_error_free(error: *mut GError);

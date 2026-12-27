@@ -24,6 +24,7 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -49,6 +50,9 @@ def main():
                         help="output path for librepo.so.0")
     parser.add_argument("--debug", required=True,
                         help="output path for the librepo.so.0.debug companion")
+    parser.add_argument("--header", required=True,
+                        help="output path for librepo.h; a copy for building "
+                             "against goes to include/librepo next to it")
     parser.add_argument('--pgo-stage', choices=['off', 'control', 'throughput', 'generate', 'use'],
                         default='off', help='internal to run-pgo.py')
     parser.add_argument('--pgo-profile', type=Path, help='absolute merged profile for use stage')
@@ -74,13 +78,13 @@ def main():
     # crate type alone gets the profile's fat LTO.
     cargo = [args.cargo, 'rustc', '--release', '-p', 'librepo-ffi', '--crate-type', 'staticlib']
     target_dir = args.target_dir
-    env = None
+    include_dir = Path(args.header).resolve().parent / 'include'
+    env = os.environ | {'LIBREPO_HEADER_DIR': str(include_dir)}
     target = []
     profiler_link = []
     if args.pgo_stage != 'off':
         # An explicit target keeps codegen flags off host build scripts. Keep
         # mode-specific intermediates even if a Meson build is reconfigured.
-        env = os.environ.copy()
         report = run([env.get('RUSTC', 'rustc'), '-vV'], cwd=args.src_root,
                      capture_output=True, text=True).stdout
         host = next(line.removeprefix('host: ') for line in report.splitlines()
@@ -118,6 +122,8 @@ def main():
         print(f'{args.pgo_stage}: target={host}, target rustflags={flags}', file=sys.stderr)
     run([*cargo, '--target-dir', target_dir], cwd=args.src_root, env=env)
     staticlib = os.path.join(target_dir, *target, 'release', 'librepo.a')
+
+    shutil.copyfile(include_dir / 'librepo' / 'librepo.h', args.header)
 
     # 2. System library link flags for glib.
     glib_libs = run([args.pkg_config, "--libs", "glib-2.0", "gio-2.0"],

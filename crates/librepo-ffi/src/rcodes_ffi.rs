@@ -14,6 +14,7 @@ use librepo_core::rcodes;
 
 use crate::glib_ffi::{self, GQuark};
 
+/// Describe an `LrRc`.
 #[no_mangle]
 pub extern "C" fn lr_strerror(rc: i32) -> *const c_char {
     let s = rcodes::strerror(rc);

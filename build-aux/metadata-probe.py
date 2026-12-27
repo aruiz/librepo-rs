@@ -400,7 +400,7 @@ def compare(distro, archive):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--distro", type=Path, required=True, help="the installed library to compare with")
-    parser.add_argument("--archive", type=Path, required=True, help="archived Rust librepo DSO")
+    parser.add_argument("--archive", type=Path, required=True, help="librepo.so.0 in its meson build directory")
     parser.add_argument("--out", type=Path, default=ROOT / "build/metadata-probe")
     parser.add_argument("--case", action="append", choices=CASE_NAMES, help="run only this case (repeatable)")
     parser.add_argument("--cc", default="cc", help="C compiler executable")
@@ -423,6 +423,7 @@ def main():
     cflags = shlex.split(subprocess.check_output(["pkg-config", "--cflags", "--libs", "glib-2.0"],
                                                 env=env, text=True, timeout=10))
     build = [args.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "include"),
+             "-I", str(libraries["archive"].parent / "include"),
              str(Path(__file__).with_suffix(".c").resolve()), str(libraries["distro"]),
              *cflags, "-ldl", "-o", str(exe)]
     subprocess.run(build, env=env, check=True, timeout=30)

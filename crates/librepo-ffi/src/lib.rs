@@ -15,11 +15,13 @@
 //! The shim forwards to the typed `rust_lr_*` exports of this crate.
 
 pub mod downloader_ffi;
+pub mod api;
 pub mod error;
 pub mod glib_ffi;
 pub mod handle_ffi;
 pub mod misc_ffi;
 pub mod parsers_ffi;
+pub mod raw;
 pub mod rcodes_ffi;
 pub mod targets;
 pub mod util_ffi;

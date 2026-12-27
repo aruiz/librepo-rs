@@ -16,20 +16,49 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 
-use crate::glib_ffi::{self, GError, GSList, GStringChunk};
+use crate::glib_ffi::{self, gboolean, GError, GList, GSList, GStringChunk};
+use crate::raw;
 
 // ---------------------------------------------------------------------------
 // Callbacks (types.h)
 // ---------------------------------------------------------------------------
 
-pub type LrProgressCb = Option<unsafe extern "C" fn(*mut c_void, f64, f64) -> c_int>;
-pub type LrEndCb = Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char) -> c_int>;
-pub type LrMirrorFailureCb = Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int>;
-pub type LrHandleMirrorFailureCb =
-    Option<unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char) -> c_int>;
-pub type LrFastestMirrorCb = Option<unsafe extern "C" fn(*mut c_void, c_int, *mut c_void)>;
-pub type LrXmlParserWarningCb =
-    Option<unsafe extern "C" fn(c_int, *mut c_char, *mut c_void, *mut *mut GError) -> c_int>;
+/// Reports the progress of a transfer. Returns an `LrCbReturnCode`.
+pub type LrProgressCb = Option<
+    unsafe extern "C" fn(clientp: *mut c_void, total_to_download: f64, now_downloaded: f64) -> c_int,
+>;
+/// Reports the end of a transfer. Returns an `LrCbReturnCode`.
+pub type LrEndCb = Option<
+    unsafe extern "C" fn(clientp: *mut c_void, status: raw::LrTransferStatus, msg: *const c_char) -> c_int,
+>;
+/// Reports that a mirror failed. Returns an `LrCbReturnCode`.
+pub type LrMirrorFailureCb = Option<
+    unsafe extern "C" fn(clientp: *mut c_void, msg: *const c_char, url: *const c_char) -> c_int,
+>;
+/// Like `LrMirrorFailureCb`, for the metadata type `metadata`.
+pub type LrHandleMirrorFailureCb = Option<
+    unsafe extern "C" fn(
+        clientp: *mut c_void,
+        msg: *const c_char,
+        url: *const c_char,
+        metadata: *const c_char,
+    ) -> c_int,
+>;
+/// Reports a stage of mirror sorting; the stage tells the type of `ptr`.
+pub type LrFastestMirrorCb =
+    Option<unsafe extern "C" fn(clientp: *mut c_void, stage: raw::LrFastestMirrorStages, ptr: *mut c_void)>;
+/// Reports a problem in an XML file. Returns `LR_CB_RET_OK` to go on.
+pub type LrXmlParserWarningCb = Option<
+    unsafe extern "C" fn(
+        type_: raw::LrXmlParserWarningType,
+        msg: *mut c_char,
+        cbdata: *mut c_void,
+        err: *mut *mut GError,
+    ) -> c_int,
+>;
+
+/// A list of `LrVar`.
+pub type LrUrlVars = GSList;
 
 // ---------------------------------------------------------------------------
 // Handles / results
@@ -270,58 +299,90 @@ impl LrResultState {
 // Yum repo / repomd (yum.h, repomd.h)
 // ---------------------------------------------------------------------------
 
+/// A downloaded or located metadata file.
+///
+/// cbindgen:field-names=[type, path]
 #[repr(C)]
 pub struct LrYumRepoPath {
+    /// Metadata type.
     pub type_: *mut c_char,
     pub path: *mut c_char,
 }
 
+/// The files of a repository.
 #[repr(C)]
 pub struct LrYumRepo {
-    pub paths: *mut GSList, // of *mut LrYumRepoPath
+    /// List of `LrYumRepoPath`.
+    pub paths: *mut GSList,
+    /// Path of repomd.xml.
     pub repomd: *mut c_char,
+    /// URL it came from.
     pub url: *mut c_char,
+    /// Directory it is in.
     pub destdir: *mut c_char,
+    /// Path of repomd.xml.asc.
     pub signature: *mut c_char,
+    /// Path of the mirrorlist.
     pub mirrorlist: *mut c_char,
+    /// Path of the metalink.
     pub metalink: *mut c_char,
-    pub use_zchunk: i32,
+    /// Whether zchunk files were allowed.
+    pub use_zchunk: gboolean,
 }
 
+/// A distro tag of repomd.xml.
 #[repr(C)]
 pub struct LrYumDistroTag {
     pub cpeid: *mut c_char,
     pub tag: *mut c_char,
 }
 
+/// A record of repomd.xml.
+///
+/// cbindgen:field-names=[type, location_href, location_base, checksum, checksum_type, checksum_open, checksum_open_type, header_checksum, header_checksum_type, timestamp, size, size_open, size_header, db_version, chunk]
 #[repr(C)]
 pub struct LrYumRepoMdRecord {
+    /// Metadata type.
     pub type_: *mut c_char,
+    /// Path in the repository.
     pub location_href: *mut c_char,
+    /// Base URL, if not that of the repository.
     pub location_base: *mut c_char,
     pub checksum: *mut c_char,
     pub checksum_type: *mut c_char,
+    /// Checksum of the uncompressed file.
     pub checksum_open: *mut c_char,
     pub checksum_open_type: *mut c_char,
+    /// Checksum of the zchunk header.
     pub header_checksum: *mut c_char,
     pub header_checksum_type: *mut c_char,
     pub timestamp: i64,
+    /// In bytes.
     pub size: i64,
+    /// Size of the uncompressed file.
     pub size_open: i64,
+    /// Size of the zchunk header.
     pub size_header: i64,
     pub db_version: c_int,
+    /// Holds the strings.
     pub chunk: *mut GStringChunk,
 }
 
+/// The contents of repomd.xml.
 #[repr(C)]
 pub struct LrYumRepoMd {
     pub revision: *mut c_char,
     pub repoid: *mut c_char,
     pub repoid_type: *mut c_char,
-    pub repo_tags: *mut GSList,    // of *mut c_char
-    pub content_tags: *mut GSList, // of *mut c_char
-    pub distro_tags: *mut GSList,  // of *mut LrYumDistroTag
-    pub records: *mut GSList,      // of *mut LrYumRepoMdRecord
+    /// List of strings.
+    pub repo_tags: *mut GSList,
+    /// List of strings.
+    pub content_tags: *mut GSList,
+    /// List of `LrYumDistroTag`.
+    pub distro_tags: *mut GSList,
+    /// List of `LrYumRepoMdRecord`.
+    pub records: *mut GSList,
+    /// Holds the strings.
     pub chunk: *mut GStringChunk,
 }
 
@@ -329,98 +390,145 @@ pub struct LrYumRepoMd {
 // Metalink / mirrorlist
 // ---------------------------------------------------------------------------
 
+/// A checksum in a metalink.
+///
+/// cbindgen:field-names=[type, value]
 #[repr(C)]
 pub struct LrMetalinkHash {
+    /// Algorithm.
     pub type_: *mut c_char,
+    /// In hexadecimal.
     pub value: *mut c_char,
 }
 
+/// A mirror in a metalink.
+///
+/// cbindgen:field-names=[protocol, type, location, preference, url]
 #[repr(C)]
 pub struct LrMetalinkUrl {
     pub protocol: *mut c_char,
     pub type_: *mut c_char,
+    /// Country code.
     pub location: *mut c_char,
+    /// Up to 100, higher is better.
     pub preference: c_int,
     pub url: *mut c_char,
 }
 
+/// An older version of the file that is also accepted.
 #[repr(C)]
 pub struct LrMetalinkAlternate {
     pub timestamp: i64,
     pub size: i64,
-    pub hashes: *mut GSList, // of *mut LrMetalinkHash
+    /// List of `LrMetalinkHash`.
+    pub hashes: *mut GSList,
 }
 
+/// The entry of one file in a metalink.
 #[repr(C)]
 pub struct LrMetalink {
     pub filename: *mut c_char,
     pub timestamp: i64,
     pub size: i64,
-    pub hashes: *mut GSList,   // of *mut LrMetalinkHash
-    pub urls: *mut GSList,     // of *mut LrMetalinkUrl
-    pub alternates: *mut GSList, // of *mut LrMetalinkAlternate
+    /// List of `LrMetalinkHash`.
+    pub hashes: *mut GSList,
+    /// List of `LrMetalinkUrl`.
+    pub urls: *mut GSList,
+    /// List of `LrMetalinkAlternate`.
+    pub alternates: *mut GSList,
 }
 
+/// A mirrorlist.
 #[repr(C)]
 pub struct LrMirrorlist {
-    pub urls: *mut GSList, // of *mut c_char
+    /// List of strings.
+    pub urls: *mut GSList,
 }
 
 // ---------------------------------------------------------------------------
 // URL vars (url_substitution.h)
 // ---------------------------------------------------------------------------
 
+/// A variable for `lr_url_substitute()`.
 #[repr(C)]
 pub struct LrVar {
+    /// Name.
     pub var: *mut c_char,
+    /// Value.
     pub val: *mut c_char,
 }
-
-/// `LrUrlVars` is a GSList of `LrVar*`.
-pub type LrUrlVars = GSList;
 
 // ---------------------------------------------------------------------------
 // Download targets (downloadtarget.h)
 // ---------------------------------------------------------------------------
 
+/// A checksum to accept.
+///
+/// cbindgen:field-names=[type, value]
 #[repr(C)]
 pub struct LrDownloadTargetChecksum {
-    pub type_: c_int, // LrChecksumType
+    pub type_: raw::LrChecksumType,
+    /// In hexadecimal.
     pub value: *mut c_char,
 }
 
+/// A file for `lr_download()`. Create it with `lr_downloadtarget_new()`.
+///
+/// cbindgen:field-names=[handle, path, baseurl, fd, fn, checksums, expectedsize, origsize, resume, progresscb, cbdata, endcb, mirrorfailurecb, chunk, byterangestart, byterangeend, no_cache, usedmirror, effectiveurl, rcode, err, userdata, is_zchunk, range, zck_dl, zck_header_size, total_to_download, downloaded]
 #[repr(C)]
 pub struct LrDownloadTarget {
+    /// Settings to use, or NULL.
     pub handle: *mut LrHandle,
+    /// Path below the base URL, or a full URL.
     pub path: *mut c_char,
+    /// Base URL, instead of the mirrors of the handle.
     pub baseurl: *mut c_char,
+    /// Descriptor to write to, or -1.
     pub fd: c_int,
+    /// File to write to, if there is no descriptor.
     pub fn_: *mut c_char,
-    pub checksums: *mut GSList, // of *mut LrDownloadTargetChecksum
+    /// List of `LrDownloadTargetChecksum`; one has to match.
+    pub checksums: *mut GSList,
+    /// In bytes, or 0 if unknown.
     pub expectedsize: i64,
+    /// `expectedsize` as given.
     pub origsize: i64,
-    pub resume: i32,
+    /// Continue a partial file.
+    pub resume: gboolean,
     pub progresscb: LrProgressCb,
+    /// First argument of the callbacks.
     pub cbdata: *mut c_void,
     pub endcb: LrEndCb,
     pub mirrorfailurecb: LrMirrorFailureCb,
+    /// Holds the strings.
     pub chunk: *mut GStringChunk,
+    /// First byte to download.
     pub byterangestart: i64,
+    /// Last byte to download, or 0.
     pub byterangeend: i64,
-    pub no_cache: i32,
-    // Filled by downloader:
+    /// Ask proxies for a fresh copy.
+    pub no_cache: gboolean,
+    /// Outcome: mirror used.
     pub usedmirror: *mut c_char,
+    /// Outcome: URL after redirects.
     pub effectiveurl: *mut c_char,
-    pub rcode: c_int,
+    /// Outcome: error code.
+    pub rcode: raw::LrRc,
+    /// Outcome: error message, or NULL.
     pub err: *mut c_char,
-    // Other:
+    /// For the caller.
     pub userdata: *mut c_void,
-    pub is_zchunk: i32,
+    /// Whether the file is zchunk.
+    pub is_zchunk: gboolean,
+    /// Value of the Range header.
     pub range: *mut c_char,
-    // zchunk (the layout with zchunk support; zck_dl is unused)
+    /// Not used.
     pub zck_dl: *mut c_void,
+    /// Size of the zchunk header.
     pub zck_header_size: i64,
+    /// For zchunk, bytes to download.
     pub total_to_download: f64,
+    /// For zchunk, bytes downloaded.
     pub downloaded: f64,
 }
 
@@ -428,49 +536,62 @@ pub struct LrDownloadTarget {
 // Package / metadata targets (package_downloader.h, metadata_downloader.h)
 // ---------------------------------------------------------------------------
 
+/// A package for `lr_download_packages()`. Create it with
+/// `lr_packagetarget_new()`.
 #[repr(C)]
 pub struct LrPackageTarget {
     pub handle: *mut LrHandle,
     pub relative_url: *mut c_char,
+    /// Directory or file to download to.
     pub dest: *mut c_char,
+    /// Base URL, instead of the mirrors of the handle.
     pub base_url: *mut c_char,
-    pub checksum_type: c_int,
+    pub checksum_type: raw::LrChecksumType,
     pub checksum: *mut c_char,
+    /// In bytes, or 0 if unknown.
     pub expectedsize: i64,
-    pub resume: i32,
+    /// Continue a partial file.
+    pub resume: gboolean,
     pub progresscb: LrProgressCb,
+    /// First argument of the callbacks.
     pub cbdata: *mut c_void,
     pub endcb: LrEndCb,
     pub mirrorfailurecb: LrMirrorFailureCb,
+    /// First byte to download.
     pub byterangestart: i64,
+    /// Last byte to download, or 0.
     pub byterangeend: i64,
-    // Filled by lr_download_packages:
+    /// Outcome: path of the file.
     pub local_path: *mut c_char,
+    /// Outcome: error message, or NULL.
     pub err: *mut c_char,
+    /// Holds the strings.
     pub chunk: *mut GStringChunk,
 }
 
-#[repr(C)]
-pub struct GList {
-    pub data: *mut c_void,
-    pub next: *mut GList,
-    pub prev: *mut GList,
-}
-
+/// A repository for `lr_download_metadata()`. Create it with
+/// `lr_metadatatarget_new2()`.
 #[repr(C)]
 pub struct LrMetadataTarget {
     pub handle: *mut LrHandle,
+    /// Outcome: the files.
     pub repo: *mut LrYumRepo,
+    /// Outcome: the contents of repomd.xml.
     pub repomd: *mut LrYumRepoMd,
     pub repomd_records_to_download: c_int,
     pub repomd_records_downloaded: c_int,
+    /// First argument of the callbacks.
     pub cbdata: *mut c_void,
     pub progresscb: LrProgressCb,
     pub mirrorfailurecb: LrMirrorFailureCb,
     pub endcb: LrEndCb,
-    pub err: *mut GList, // of *mut c_char
+    /// Outcome: list of error messages.
+    pub err: *mut GList,
+    /// Holds the strings.
     pub chunk: *mut GStringChunk,
+    /// Not used.
     pub download_target: *mut LrDownloadTarget,
+    /// gpg home directory, instead of that of the handle.
     pub gnupghomedir: *mut c_char,
 }
 
@@ -478,12 +599,20 @@ pub struct LrMetadataTarget {
 // Fastestmirror (fastestmirror.h)
 // ---------------------------------------------------------------------------
 
+/// Never used; librepo.h declares it without contents.
+pub enum LrCurlHandle {}
+
+/// A probed mirror.
 #[repr(C)]
 pub struct LrFastestMirror {
-    pub url: *mut c_char, // points to a string passed by the user
-    pub curl: *mut c_void, // opaque internal handle
+    /// The string that was passed in.
+    pub url: *mut c_char,
+    /// Not for the caller.
+    pub curl: *mut LrCurlHandle,
+    /// In seconds, or negative if there was no answer.
     pub plain_connect_time: f64,
-    pub cached: i32,
+    /// Whether the time comes from the cache.
+    pub cached: gboolean,
 }
 
 // ---------------------------------------------------------------------------

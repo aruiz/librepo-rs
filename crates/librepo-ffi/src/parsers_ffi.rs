@@ -35,13 +35,13 @@ unsafe fn file_from_fd(fd: c_int) -> Option<std::fs::File> {
 // url_substitution
 // ---------------------------------------------------------------------------
 
-/// `LrUrlVars` is a GSList of `LrVar*` (deep copies owned by the list).
+/// Set a variable, or remove it if `value` is NULL. Returns the new list.
 #[no_mangle]
 pub unsafe extern "C" fn lr_urlvars_set(
-    list: *mut GSList,
+    list: *mut crate::targets::LrUrlVars,
     var: *const c_char,
     value: *const c_char,
-) -> *mut GSList {
+) -> *mut crate::targets::LrUrlVars {
     let var_s = cstr(var);
     let value_s = cstr_opt(value);
     // The list stores g_strdup'ed LrVars: consume the existing one into a
@@ -90,8 +90,9 @@ unsafe extern "C" fn free_lrv(v: *mut c_void) {
     }
 }
 
+/// Free a list of variables.
 #[no_mangle]
-pub unsafe extern "C" fn lr_urlvars_free(list: *mut GSList) {
+pub unsafe extern "C" fn lr_urlvars_free(list: *mut crate::targets::LrUrlVars) {
     unsafe {
         glib_ffi::g_slist_free_full(list, Some(free_lrv));
     }
@@ -125,10 +126,13 @@ impl<'a> Iterator for UrlVarsIter<'a> {
     }
 }
 
+/// Replace the variables of a URL. `$name` and `${name}` work; a name is
+/// made of letters and digits, with single underscores inside. Unknown
+/// variables stay as they are.
 #[no_mangle]
 pub unsafe extern "C" fn lr_url_substitute(
     url: *const c_char,
-    list: *mut GSList,
+    list: *mut crate::targets::LrUrlVars,
 ) -> *mut c_char {
     let url_b: &[u8] = if url.is_null() {
         b""
@@ -148,6 +152,7 @@ pub unsafe extern "C" fn lr_url_substitute(
 // mirrorlist
 // ---------------------------------------------------------------------------
 
+/// Create an empty mirrorlist.
 #[no_mangle]
 pub unsafe extern "C" fn lr_mirrorlist_init() -> *mut LrMirrorlist {
     let ml = Box::new(LrMirrorlist {
@@ -156,6 +161,7 @@ pub unsafe extern "C" fn lr_mirrorlist_init() -> *mut LrMirrorlist {
     Box::into_raw(ml)
 }
 
+/// Parse a mirrorlist.
 #[no_mangle]
 pub unsafe extern "C" fn lr_mirrorlist_parse_file(
     mirrorlist: *mut LrMirrorlist,
@@ -189,6 +195,7 @@ unsafe extern "C" fn free_cstring_list_item(p: *mut c_void) {
     }
 }
 
+/// Free a mirrorlist.
 #[no_mangle]
 pub unsafe extern "C" fn lr_mirrorlist_free(mirrorlist: *mut LrMirrorlist) {
     if mirrorlist.is_null() {
@@ -204,6 +211,7 @@ pub unsafe extern "C" fn lr_mirrorlist_free(mirrorlist: *mut LrMirrorlist) {
 // metalink
 // ---------------------------------------------------------------------------
 
+/// Create an empty metalink.
 #[no_mangle]
 pub unsafe extern "C" fn lr_metalink_init() -> *mut LrMetalink {
     let ml = Box::new(LrMetalink {
@@ -231,6 +239,7 @@ pub(crate) fn hashes_to_slist(hashes: &[MetalinkHash]) -> *mut GSList {
     list.finish()
 }
 
+/// Parse the entry of `filename` in a metalink.
 #[no_mangle]
 pub unsafe extern "C" fn lr_metalink_parse_file(
     metalink: *mut LrMetalink,
@@ -392,6 +401,7 @@ unsafe fn free_metalink_content(ml: *mut LrMetalink) {
     }
 }
 
+/// Free a metalink.
 #[no_mangle]
 pub unsafe extern "C" fn lr_metalink_free(metalink: *mut LrMetalink) {
     if metalink.is_null() {
@@ -407,6 +417,7 @@ pub unsafe extern "C" fn lr_metalink_free(metalink: *mut LrMetalink) {
 // repomd
 // ---------------------------------------------------------------------------
 
+/// Create an empty index.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_init() -> *mut LrYumRepoMd {
     let repomd = Box::new(LrYumRepoMd {
@@ -422,6 +433,7 @@ pub unsafe extern "C" fn lr_yum_repomd_init() -> *mut LrYumRepoMd {
     Box::into_raw(repomd)
 }
 
+/// Parse a repomd.xml.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_parse_file(
     repomd: *mut LrYumRepoMd,
@@ -566,6 +578,7 @@ unsafe extern "C" fn free_record(p: *mut c_void) {
     }
 }
 
+/// Free an index.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_free(repomd: *mut LrYumRepoMd) {
     if repomd.is_null() {
@@ -584,6 +597,7 @@ pub unsafe extern "C" fn lr_yum_repomd_free(repomd: *mut LrYumRepoMd) {
     }
 }
 
+/// The record of a metadata type, or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_get_record(
     repomd: *mut LrYumRepoMd,
@@ -604,6 +618,7 @@ pub unsafe extern "C" fn lr_yum_repomd_get_record(
     std::ptr::null_mut()
 }
 
+/// The newest timestamp of all records.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repomd_get_highest_timestamp(
     repomd: *mut LrYumRepoMd,
@@ -656,7 +671,7 @@ pub extern "C" fn lr_detect_protocol(url: *const c_char) -> c_int {
 pub unsafe extern "C" fn lr_lrmirrorlist_append_url(
     list: *mut GSList,
     url: *const c_char,
-    urlvars: *mut GSList,
+    urlvars: *mut crate::targets::LrUrlVars,
 ) -> *mut GSList {
     let url_s = cstr(url);
     let vars = urlvars_to_vec(urlvars);
@@ -671,7 +686,7 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_url(
 pub unsafe extern "C" fn lr_lrmirrorlist_append_mirrorlist(
     list: *mut GSList,
     mirrorlist: *mut LrMirrorlist,
-    urlvars: *mut GSList,
+    urlvars: *mut crate::targets::LrUrlVars,
 ) -> *mut GSList {
     let vars = urlvars_to_vec(urlvars);
     let mut suffix = glib_ffi::GsListBuilder::default();
@@ -692,7 +707,7 @@ pub unsafe extern "C" fn lr_lrmirrorlist_append_metalink(
     list: *mut GSList,
     metalink: *mut LrMetalink,
     suffix: *const c_char,
-    urlvars: *mut GSList,
+    urlvars: *mut crate::targets::LrUrlVars,
 ) -> *mut GSList {
     let vars = urlvars_to_vec(urlvars);
     let suffix_s = cstr_opt(suffix);

@@ -62,7 +62,8 @@ class Probe:
         self.hashes = {variant: digest(path / "librepo.so.0") for variant, path in library_dirs.items()}
         flags = run(["pkg-config", "--cflags", "--libs", "glib-2.0"]).stdout.split()
         cc = os.environ.get("CC", "cc")
-        common = [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "include"]
+        common = [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "include",
+                  "-I", library_dirs["rust"] / "include"]
         run([*common, ROOT / "build-aux/cache-probe.c", *flags,
              library_dirs["rust"] / "librepo.so.0", "-o", self.probe])
         run([*common, "-shared", "-fPIC", ROOT / "build-aux/cache-trace.c", *flags,
@@ -610,7 +611,7 @@ def dnf_timings(probe, variant, samples, cmd, download, path, requests, pairs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--rust", type=Path, required=True, help="directory containing ordinary Rust librepo.so.0")
+    parser.add_argument("--rust", type=Path, required=True, help="meson build directory with librepo.so.0")
     parser.add_argument("--system", type=Path, help="optional directory containing another librepo.so.0 to compare with")
     parser.add_argument("--baseline", type=Path, help="directory containing archived baseline librepo.so.0")
     parser.add_argument("--mode", choices=("direct", "timing", "transient", "dnf", "all"), default="direct")

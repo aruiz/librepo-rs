@@ -54,7 +54,7 @@ endif
 
 librepo = custom_target(
   'librepo',
-  output: ['librepo.so.0', 'librepo.so.0.debug'],
+  output: ['librepo.so.0', 'librepo.so.0.debug', 'librepo.h'],
   command: [
     python, files('build-aux/meson-dist.py'),
     '--src-root', meson.project_source_root(),
@@ -66,6 +66,7 @@ librepo = custom_target(
     '--strip', strip.full_path(),
     '--so', '@OUTPUT0@',
     '--debug', '@OUTPUT1@',
+    '--header', '@OUTPUT2@',
     pgo_args,
   ],
   console: true,
@@ -74,7 +75,11 @@ librepo = custom_target(
   # cargo's own incremental build decide what to rebuild.
   build_always_stale: true,
   install: true,
-  install_dir: [get_option('libdir'), get_option('libdir')],
+  install_dir: [
+    get_option('libdir'),
+    get_option('libdir'),
+    get_option('includedir') / 'librepo',
+  ],
 )
 
 # Development symlink so `-lrepo` (librepo.pc) resolves; dnf and friends
@@ -82,6 +87,8 @@ librepo = custom_target(
 install_symlink('librepo.so', pointing_to: 'librepo.so.0',
   install_dir: get_option('libdir'))
 
+# librepo.h is generated from the Rust sources with the library.  These
+# only include it.
 librepo_headers = files(
     'include/librepo/checksum.h',
     'include/librepo/downloader.h',
@@ -89,7 +96,6 @@ librepo_headers = files(
     'include/librepo/fastestmirror.h',
     'include/librepo/gpg.h',
     'include/librepo/handle.h',
-    'include/librepo/librepo.h',
     'include/librepo/metadata_downloader.h',
     'include/librepo/metalink.h',
     'include/librepo/mirrorlist.h',
@@ -141,7 +147,7 @@ if doxygen.found()
   )
 
   custom_target('librepo-doc',
-    input: [doxyfile, librepo_headers],
+    input: [doxyfile, librepo[2]],
     output: 'librepo-doc.stamp',
     command: [
       python, files('build-aux/run-doxygen.py'),

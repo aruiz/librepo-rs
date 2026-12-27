@@ -23,6 +23,7 @@ use crate::targets::{LrDownloadTargetChecksum, LrMetalinkHash};
 // util.h
 // ---------------------------------------------------------------------------
 
+/// Initialize the library. Called on demand; calling it again does nothing.
 #[no_mangle]
 pub extern "C" fn lr_global_init() {
     librepo_core::curl::global_init();
@@ -31,6 +32,7 @@ pub extern "C" fn lr_global_init() {
     });
 }
 
+/// Log the versions in use.
 #[no_mangle]
 pub extern "C" fn lr_log_librepo_summary() {
     let ver = librepo_core::VERSION;
@@ -45,37 +47,44 @@ pub extern "C" fn lr_log_librepo_summary() {
     }
 }
 
+/// Print a message and abort.
 #[no_mangle]
 pub extern "C" fn lr_out_of_memory() {
     eprintln!("librepo-rs: Out of memory");
     std::process::abort();
 }
 
+/// Allocate memory; abort if there is none.
 #[no_mangle]
 pub unsafe extern "C" fn lr_malloc(len: usize) -> *mut c_void {
     unsafe { glib_ffi::g_malloc(len) }
 }
 
+/// Allocate zeroed memory; abort if there is none.
 #[no_mangle]
 pub unsafe extern "C" fn lr_malloc0(len: usize) -> *mut c_void {
     unsafe { glib_ffi::g_malloc0(len) }
 }
 
+/// Resize an allocation; abort if there is no memory.
 #[no_mangle]
 pub unsafe extern "C" fn lr_realloc(ptr: *mut c_void, len: usize) -> *mut c_void {
     unsafe { glib_ffi::g_realloc(ptr, len) }
 }
 
+/// Free memory allocated by this library.
 #[no_mangle]
 pub unsafe extern "C" fn lr_free(mem: *mut c_void) {
     unsafe { glib_ffi::g_free(mem) }
 }
 
+/// Open an unlinked temporary file. Returns its descriptor, or -1.
 #[no_mangle]
 pub extern "C" fn lr_gettmpfile() -> c_int {
     librepo_core::util::gettmpfile()
 }
 
+/// Create a temporary directory. Returns its path, or NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_gettmpdir() -> *mut c_char {
     match librepo_core::util::gettmpdir() {
@@ -93,16 +102,19 @@ pub unsafe extern "C" fn rust_lr_pathconcat(parts: *const *const c_char) -> *mut
     unsafe { strdup_rust(&result) }
 }
 
+/// Remove a directory and everything in it.
 #[no_mangle]
 pub unsafe extern "C" fn lr_remove_dir(path: *const c_char) -> c_int {
     librepo_core::util::remove_dir(&cstr(path))
 }
 
+/// Copy the contents of an open file to another. Returns 0, or -1 on error.
 #[no_mangle]
 pub unsafe extern "C" fn lr_copy_content(source: c_int, dest: c_int) -> c_int {
     librepo_core::util::copy_content(source, dest)
 }
 
+/// Turn an absolute path into a file:// URL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_prepend_url_protocol(path: *const c_char) -> *mut c_char {
     match librepo_core::util::prepend_url_protocol(&cstr(path)) {
@@ -111,6 +123,7 @@ pub unsafe extern "C" fn lr_prepend_url_protocol(path: *const c_char) -> *mut c_
     }
 }
 
+/// Copy a string into a chunk. NULL stays NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_string_chunk_insert(
     chunk: *mut GStringChunk,
@@ -122,12 +135,14 @@ pub unsafe extern "C" fn lr_string_chunk_insert(
     unsafe { chunk_insert(chunk, &cstr(string)) }
 }
 
+/// An `LrXmlParserWarningCb` that logs the warning.
 #[no_mangle]
+#[allow(unused_variables)]
 pub unsafe extern "C" fn lr_xml_parser_warning_logger(
-    _type_: c_int,
+    type_: crate::raw::LrXmlParserWarningType,
     msg: *mut c_char,
-    _cbdata: *mut c_void,
-    _err: *mut *mut GError,
+    cbdata: *mut c_void,
+    err: *mut *mut GError,
 ) -> c_int {
     let msg_s = unsafe { cstr(msg) };
     unsafe {
@@ -139,10 +154,12 @@ pub unsafe extern "C" fn lr_xml_parser_warning_logger(
     0
 }
 
+/// Find the strongest supported checksum in a list of `LrMetalinkHash`.
+/// `value` points into the list. FALSE if there is none.
 #[no_mangle]
 pub unsafe extern "C" fn lr_best_checksum(
     list: *mut GSList,
-    type_: *mut c_int,
+    type_: *mut crate::raw::LrChecksumType,
     value: *mut *mut c_char,
 ) -> glib_ffi::gboolean {
     let mut hashes = Vec::new();
@@ -172,6 +189,7 @@ pub unsafe extern "C" fn lr_best_checksum(
     }
 }
 
+/// The scheme and host of a URL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_url_without_path(url: *const c_char) -> *mut c_char {
     if url.is_null() {
@@ -183,6 +201,7 @@ pub unsafe extern "C" fn lr_url_without_path(url: *const c_char) -> *mut c_char 
     }
 }
 
+/// Copy an array of strings that ends with NULL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_strv_dup(array: *mut *mut c_char) -> *mut *mut c_char {
     if array.is_null() {
@@ -202,23 +221,23 @@ pub unsafe extern "C" fn lr_strv_dup(array: *mut *mut c_char) -> *mut *mut c_cha
     }
 }
 
+/// Whether a string is a path or file:// URL.
 #[no_mangle]
 pub unsafe extern "C" fn lr_is_local_path(path: *const c_char) -> glib_ffi::gboolean {
     librepo_core::util::is_local_path(&cstr(path)).into()
 }
 
+/// Save a key file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_key_file_save_to_file(
-    key_file: *mut GStringChunk, // actually *mut GKeyFile; type-punned to avoid confusion
+    key_file: *mut glib_ffi::GKeyFile,
     filename: *const c_char,
     error: *mut *mut GError,
 ) -> glib_ffi::gboolean {
-    // The real signature takes a GKeyFile*; treat it as such via raw FFI.
-    let kf = key_file as *mut crate::glib_ffi::GKeyFile;
     unsafe {
         let mut length: usize = 0;
         let mut gerr: *mut GError = std::ptr::null_mut();
-        let data = glib_ffi::g_key_file_to_data(kf, &mut length, &mut gerr);
+        let data = glib_ffi::g_key_file_to_data(key_file, &mut length, &mut gerr);
         if data.is_null() {
             if !gerr.is_null() && !error.is_null() && (*error).is_null() {
                 *error = gerr;
@@ -247,6 +266,7 @@ pub unsafe extern "C" fn lr_key_file_save_to_file(
     }
 }
 
+/// List the files with an extension under a directory.
 #[no_mangle]
 pub unsafe extern "C" fn lr_get_recursive_files(
     path: *mut c_char,
@@ -279,22 +299,25 @@ impl IntoRawSlist for *mut GSList {
 // checksum.h
 // ---------------------------------------------------------------------------
 
+/// The algorithm of a name such as "sha256".
 #[no_mangle]
-pub unsafe extern "C" fn lr_checksum_type(type_: *const c_char) -> c_int {
+pub unsafe extern "C" fn lr_checksum_type(type_: *const c_char) -> crate::raw::LrChecksumType {
     ChecksumType::from_name(&cstr(type_)).code()
 }
 
+/// The name of an algorithm, or NULL.
 #[no_mangle]
-pub unsafe extern "C" fn lr_checksum_type_to_str(type_: c_int) -> *const c_char {
+pub unsafe extern "C" fn lr_checksum_type_to_str(type_: crate::raw::LrChecksumType) -> *const c_char {
     match ChecksumType::from_code(type_ as u32) {
         Some(t) => static_cstr(t.name()),
         None => std::ptr::null(),
     }
 }
 
+/// The checksum of an open file, in hexadecimal.
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_fd(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     fd: c_int,
     err: *mut *mut GError,
 ) -> *mut c_char {
@@ -309,9 +332,12 @@ pub unsafe extern "C" fn lr_checksum_fd(
     })
 }
 
+/// Compare the checksum of an open file with an expected one. With
+/// `caching`, keep it in the file's extended attributes and use the one
+/// found there.
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_fd_cmp(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     fd: c_int,
     expected: *const c_char,
     caching: glib_ffi::gboolean,
@@ -321,9 +347,11 @@ pub unsafe extern "C" fn lr_checksum_fd_cmp(
     lr_checksum_fd_compare(type_, fd, expected, caching, matches, std::ptr::null_mut(), err)
 }
 
+/// Like `lr_checksum_fd_cmp()`, and also return the checksum in
+/// `calculated`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_fd_compare(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     fd: c_int,
     expected: *const c_char,
     caching: glib_ffi::gboolean,
@@ -364,7 +392,7 @@ pub unsafe extern "C" fn lr_checksum_fd_compare(
 
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_fd_compare_digest(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     fd: c_int,
     expected: *const c_char,
     digest: *const c_char,
@@ -406,6 +434,7 @@ pub unsafe extern "C" fn lr_checksum_fd_compare_digest(
     })
 }
 
+/// Remove the cached checksums of an open file.
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_clear_cache(fd: c_int) {
     let file = unsafe { std::fs::File::from_raw_fd(libc::dup(fd)) };
@@ -418,7 +447,7 @@ pub unsafe extern "C" fn lr_checksum_clear_cache(fd: c_int) {
 
 #[no_mangle]
 pub unsafe extern "C" fn lr_checksum_ctx_new(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     err: *mut *mut GError,
 ) -> *mut ChecksumCtx {
     let domain = rcodes_ffi::lr_checksum_error_quark();
@@ -495,9 +524,10 @@ pub unsafe extern "C" fn lr_checksum_ctx_free(ctx: *mut ChecksumCtx) {
 // downloadtarget checksum helpers
 // ---------------------------------------------------------------------------
 
+/// Create a checksum for a download target.
 #[no_mangle]
 pub unsafe extern "C" fn lr_downloadtargetchecksum_new(
-    type_: c_int,
+    type_: crate::raw::LrChecksumType,
     value: *const c_char,
 ) -> *mut LrDownloadTargetChecksum {
     unsafe {
@@ -519,6 +549,7 @@ unsafe extern "C" fn free_dt_checksum(p: *mut c_void) {
     }
 }
 
+/// Free a checksum.
 #[no_mangle]
 pub unsafe extern "C" fn lr_downloadtargetchecksum_free(c: *mut LrDownloadTargetChecksum) {
     unsafe {

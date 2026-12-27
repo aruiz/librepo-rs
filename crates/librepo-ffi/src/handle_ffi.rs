@@ -47,6 +47,7 @@ fn handle_domain() -> glib_ffi::GQuark {
 // handle lifecycle
 // ---------------------------------------------------------------------------
 
+/// Create a handle.
 #[no_mangle]
 pub unsafe extern "C" fn lr_handle_init() -> *mut LrHandle {
     librepo_core::curl::global_init();
@@ -64,6 +65,7 @@ pub unsafe extern "C" fn lr_handle_init() -> *mut LrHandle {
     }
 }
 
+/// Free a handle.
 #[no_mangle]
 pub unsafe extern "C" fn lr_handle_free(handle: *mut LrHandle) {
     if handle.is_null() {
@@ -707,6 +709,8 @@ pub unsafe extern "C" fn rust_lr_handle_getinfo_ptr(
 // perform / network_wait / prepare_internal_mirrorlist
 // ---------------------------------------------------------------------------
 
+/// Download or locate the repository the handle describes, and fill
+/// `result`.
 #[no_mangle]
 pub unsafe extern "C" fn lr_handle_perform(
     handle: *mut LrHandle,
@@ -753,12 +757,15 @@ pub unsafe extern "C" fn lr_handle_perform(
     })
 }
 
+/// Wait up to `seconds` for the network to come up. Running out of time is
+/// not an error. `cancellable` is ignored.
 #[no_mangle]
+#[allow(unused_variables)]
 pub unsafe extern "C" fn lr_handle_network_wait(
     handle: *mut LrHandle,
     err: *mut *mut GError,
     seconds: u32,
-    _cancellable: *mut crate::glib_ffi::GCancellable,
+    cancellable: *mut crate::glib_ffi::GCancellable,
 ) -> glib_ffi::gboolean {
     let domain = rcodes_ffi::lr_handle_error_quark();
     guard_bool(err, domain, || {
@@ -816,11 +823,13 @@ pub unsafe extern "C" fn lr_handle_prepare_internal_mirrorlist(
 // result.h
 // ---------------------------------------------------------------------------
 
+/// Create an empty result.
 #[no_mangle]
 pub unsafe extern "C" fn lr_result_init() -> *mut crate::targets::LrResultState {
     Box::into_raw(Box::new(crate::targets::LrResultState::new()))
 }
 
+/// Empty a result.
 #[no_mangle]
 pub unsafe extern "C" fn lr_result_clear(result: *mut crate::targets::LrResultState) {
     if result.is_null() {
@@ -831,6 +840,7 @@ pub unsafe extern "C" fn lr_result_clear(result: *mut crate::targets::LrResultSt
     }
 }
 
+/// Free a result and everything obtained from it.
 #[no_mangle]
 pub unsafe extern "C" fn lr_result_free(result: *mut crate::targets::LrResultState) {
     if result.is_null() {
@@ -913,6 +923,7 @@ pub unsafe extern "C" fn rust_lr_result_getinfo_timestamp(
 // yum.h helpers exposed to tests
 // ---------------------------------------------------------------------------
 
+/// Create an empty repository description.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repo_init() -> *mut LrYumRepo {
     Box::into_raw(Box::new(LrYumRepo {
@@ -927,6 +938,7 @@ pub unsafe extern "C" fn lr_yum_repo_init() -> *mut LrYumRepo {
     }))
 }
 
+/// Free a repository description.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repo_free(repo: *mut LrYumRepo) {
     if repo.is_null() {
@@ -956,6 +968,8 @@ unsafe extern "C" fn free_repo_path_node(p: *mut c_void) {
     }
 }
 
+/// Path of the file of a metadata type, or NULL. A type downloaded as
+/// zchunk is found under its plain name.
 #[no_mangle]
 pub unsafe extern "C" fn lr_yum_repo_path(
     repo: *mut LrYumRepo,
@@ -980,6 +994,7 @@ pub unsafe extern "C" fn lr_yum_repo_path(
     find(&type_s).unwrap_or(std::ptr::null())
 }
 
+/// Create the repodata directory in the destination of a handle.
 #[no_mangle]
 pub unsafe extern "C" fn lr_prepare_repodata_dir(
     handle: *mut LrHandle,
@@ -995,6 +1010,7 @@ pub unsafe extern "C" fn lr_prepare_repodata_dir(
     })
 }
 
+/// Store the mirrorlist of a handle in its destination.
 #[no_mangle]
 pub unsafe extern "C" fn lr_store_mirrorlist_files(
     handle: *mut LrHandle,
@@ -1026,6 +1042,7 @@ pub unsafe extern "C" fn lr_store_mirrorlist_files(
     })
 }
 
+/// Store the metalink of a handle in its destination.
 #[no_mangle]
 pub unsafe extern "C" fn lr_copy_metalink_content(
     handle: *mut LrHandle,

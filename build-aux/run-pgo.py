@@ -331,6 +331,7 @@ def main():
         binary = directory / 'pgo-consumer'
         flags = shlex.split(run(['pkg-config', '--cflags', '--libs', 'glib-2.0']))
         run(['cc', '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', '-I', ROOT / 'include',
+             '-I', directory / 'include',
              ROOT / 'build-aux/pgo-consumer.c', directory / SONAME, *flags, '-o', binary,
              f'-Wl,-rpath,{directory}'])
         verify_loaded(binary, directory, env)
