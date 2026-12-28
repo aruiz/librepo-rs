@@ -11,8 +11,8 @@ container first.
 
 ## Building
 
-You need Rust 1.88, meson, a C compiler, pkg-config, binutils, the GLib
-and libcurl development files, and `gpg`.
+You need Rust 1.88, meson, a C compiler, pkg-config, binutils, and the
+GLib and libcurl development files.
 
 ```sh
 meson setup build
@@ -22,6 +22,9 @@ cargo test              # all the tests
 ```
 
 `meson install -C build` installs the library, headers and `librepo.pc`.
+
+The library runs `gpg` to check signatures and import keys, so packages
+of it have to depend on `gpg`. The tests need it too.
 
 ## Performance
 

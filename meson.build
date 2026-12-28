@@ -35,6 +35,13 @@ pkgcfg = find_program('pkg-config')
 objcopy = find_program('objcopy')
 strip = find_program('strip')
 
+# The library runs gpg, so only the tests need it here.
+gpg = find_program('gpg', required: get_option('tests').enabled())
+run_tests = get_option('tests').allowed() and gpg.found()
+if not gpg.found()
+  warning('gpg not found: the library needs it at runtime to check signatures and import keys')
+endif
+
 pgo_stage = get_option('pgo_stage')
 pgo_args = []
 if pgo_stage != 'off'
@@ -137,7 +144,7 @@ configure_file(
 # call it as C would.
 # ---------------------------------------------------------------------------
 
-if get_option('tests').allowed()
+if run_tests
   test('abi', cargo,
     args: [
       'test', '-p', 'librepo-ffi', '--test', 'abi',
@@ -181,7 +188,7 @@ if doxygen.found()
 endif
 
 summary({
-  'ABI tests': get_option('tests').allowed(),
+  'ABI tests': run_tests,
   'API docs (doxygen)': doxygen.found(),
   'install prefix': get_option('prefix'),
 }, section: 'librepo')
