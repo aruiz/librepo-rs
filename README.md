@@ -41,6 +41,11 @@ Files are checksummed as they download instead of in a second pass, and
 cached zchunk files aren't read in full again on every load. Small
 packages take about the same time.
 
+The first zchunk download is faster because there is nothing to reuse
+yet, so librepo-rs treats it like any other file and checks it once, as it
+arrives. librepo writes and checks its thousands of chunks one by one,
+then reads the whole file back to check it again.
+
 ## Differences
 
 - zchunk is built in, so libzck isn't needed. The `lr_zck_*` functions
