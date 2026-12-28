@@ -12,7 +12,7 @@ container first.
 ## Building
 
 You need Rust 1.88, meson, a C compiler, pkg-config, binutils, the GLib
-development files, libcurl and `gpg`.
+and libcurl development files, and `gpg`.
 
 ```sh
 meson setup build

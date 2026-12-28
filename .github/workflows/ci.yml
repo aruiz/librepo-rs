@@ -33,7 +33,7 @@ jobs:
     steps:
       - run: >-
           dnf -y -q install rust cargo gcc-c++ gnupg2 glib2-devel
-          pkgconf-pkg-config meson ninja-build binutils python3
+          libcurl-devel pkgconf-pkg-config meson ninja-build binutils python3
       - uses: actions/checkout@v7
       - run: meson setup build -Ddocs=disabled
       - run: meson compile -C build
