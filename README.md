@@ -25,18 +25,21 @@ cargo test              # all the tests
 
 ## Performance
 
-The biggest gains are with zchunk metadata, which Fedora uses:
+The biggest gains are with zchunk metadata, which Fedora uses, and big
+packages:
 
 | | librepo 1.22.1 | librepo-rs |
 |---|---|---|
-| Load it from the cache | 92 ms | 0.3 ms |
+| Load zchunk metadata from the cache | 92 ms | 0.3 ms |
 | Download it, 45 MB | 1.31 s | 0.26 s |
 | Update it from the day before* | 1.94 s | 0.76 s |
+| Download a 256 MB package, with checksum | 1.46 s | 1.29 s |
 
 \* Over an emulated 100 Mbit/s link; the rest is over local HTTP.
 
-Package downloads take about the same time or slightly less. So do whole
-dnf5 commands, which spend most of their time on other work.
+Files are checksummed as they download instead of in a second pass, and
+cached zchunk files aren't read in full again on every load. Small
+packages take about the same time.
 
 ## Differences
 
