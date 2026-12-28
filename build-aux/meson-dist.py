@@ -53,6 +53,8 @@ def main():
     parser.add_argument("--header", required=True,
                         help="output path for librepo.h; a copy for building "
                              "against goes to include/librepo next to it")
+    parser.add_argument('--gpg-backend', choices=['gpg', 'rpm'], default='gpg',
+                        help='what checks OpenPGP signatures')
     parser.add_argument('--pgo-stage', choices=['off', 'control', 'throughput', 'generate', 'use'],
                         default='off', help='internal to run-pgo.py')
     parser.add_argument('--pgo-profile', type=Path, help='absolute merged profile for use stage')
@@ -77,6 +79,8 @@ def main():
     # opt-level "s" -- all go through the GOT.  Building the staticlib
     # crate type alone gets the profile's fat LTO.
     cargo = [args.cargo, 'rustc', '--release', '-p', 'librepo-ffi', '--crate-type', 'staticlib']
+    if args.gpg_backend == 'rpm':
+        cargo += ['--features', 'rpm']
     target_dir = args.target_dir
     include_dir = Path(args.header).resolve().parent / 'include'
     env = os.environ | {'LIBREPO_HEADER_DIR': str(include_dir)}
@@ -129,6 +133,12 @@ def main():
     glib_libs = run([args.pkg_config, "--libs", "glib-2.0", "gio-2.0"],
                     capture_output=True, text=True).stdout.split()
 
+    # rpm.pc also has librpm, which --as-needed drops.
+    rpm_libs = []
+    if args.gpg_backend == 'rpm':
+        rpm_libs = run([args.pkg_config, "--libs", "rpm"],
+                       capture_output=True, text=True).stdout.split()
+
     # Export the C API only.  The staticlib's Rust symbols have default
     # visibility; exported, they would fill the dynamic symbol table with
     # thousands of mangled names and keep --gc-sections from dropping
@@ -153,6 +163,7 @@ def main():
         *profiler_link,
         "-L/usr/lib64",
         *glib_libs,
+        *rpm_libs,
         "-Wl,-l:libcurl.so.4",
         "-lpthread", "-ldl", "-lm",
     ])

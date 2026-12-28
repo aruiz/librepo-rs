@@ -19,24 +19,39 @@ permissions:
 
 jobs:
   rust-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        gpg_backend: [gpg, rpm]
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:45
     steps:
-      - run: dnf -y -q install rust cargo gcc-c++ gnupg2 glib2-devel pkgconf-pkg-config
+      - run: dnf -y -q install rust cargo gcc-c++ gnupg2 glib2-devel rpm-devel pkgconf-pkg-config
       - uses: actions/checkout@v7
-      - run: cargo test
+      - run: cargo test ${{ matrix.gpg_backend == 'rpm' && '--features librepo-ffi/rpm' || '' }}
 
   # The ABI tests, on the librepo.so.0 that would be installed.
   abi-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        gpg_backend: [gpg, rpm]
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:45
     steps:
       - run: >-
           dnf -y -q install rust cargo gcc-c++ gnupg2 glib2-devel
-          libcurl-devel pkgconf-pkg-config meson ninja-build binutils python3
+          libcurl-devel rpm-devel pkgconf-pkg-config meson ninja-build
+          binutils python3
       - uses: actions/checkout@v7
-      - run: meson setup build -Ddocs=disabled
+      - run: >-
+          meson setup build -Ddocs=disabled -Dtests=enabled
+          -Dgpg_backend=${{ matrix.gpg_backend }}
       - run: meson compile -C build
       # dnf links against this soname.
       - run: 'readelf -d build/librepo.so.0 | grep -F "Library soname: [librepo.so.0]"'
+      # The rpm library is linked when asked for, and only then.
+      - run: >-
+          test "$(readelf -d build/librepo.so.0 | grep -c 'librpmio\.so')"
+          = "${{ matrix.gpg_backend == 'rpm' && 1 || 0 }}"
       - run: meson test -C build --print-errorlogs

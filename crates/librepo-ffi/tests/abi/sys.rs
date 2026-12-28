@@ -67,6 +67,9 @@ fn build_archive() -> PathBuf {
     if !cfg!(debug_assertions) {
         cargo.arg("--release");
     }
+    if cfg!(feature = "rpm") {
+        cargo.args(["--features", "rpm"]);
+    }
     let output = cargo.output().expect("cannot run cargo");
     let messages = String::from_utf8_lossy(&output.stdout);
     let errors = String::from_utf8_lossy(&output.stderr);
@@ -83,6 +86,7 @@ fn link_archive(archive: &Path, output: &Path) {
         .arg(archive)
         .arg("-Wl,--no-whole-archive")
         .args(pkg_config("--libs"))
+        .args(cfg!(feature = "rpm").then_some("-lrpmio"))
         .args(["-Wl,-l:libcurl.so.4", "-lpthread", "-ldl", "-lm"])
         .output()
         .expect("cannot run the C compiler");

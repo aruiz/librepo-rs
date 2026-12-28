@@ -23,8 +23,11 @@ cargo test              # all the tests
 
 `meson install -C build` installs the library, headers and `librepo.pc`.
 
-The library runs `gpg` to check signatures and import keys, so packages
-of it have to depend on `gpg`. The tests need it too.
+By default the library runs `gpg` to check signatures and import keys, so
+packages of it have to depend on `gpg`. With `-Dgpg_backend=rpm` it uses
+rpm's library instead, like Fedora's librepo: that needs the rpm
+development files to build but no `gpg`, and it's faster. For cargo, that
+is `--features librepo-ffi/rpm`. The tests need `gpg` either way.
 
 ## Performance
 
@@ -55,7 +58,8 @@ then reads the whole file back to check it again.
   are missing, since they use libzck types.
 - Repositories that haven't changed in 30 days are fetched as plain files
   instead of zchunk, because those are smaller.
-- Signatures are checked by running `gpg`.
+- Signatures are checked by running `gpg`, or with rpm's library. Both
+  reject expired and revoked keys. rpm also rejects SHA-1 signatures.
 - `version.h` and `librepo.pc` say 1.22.1, the librepo version this
   matches. Our own releases are numbered separately.
 

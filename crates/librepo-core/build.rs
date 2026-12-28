@@ -51,5 +51,23 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=curl");
         }
     }
+    if std::env::var_os("CARGO_FEATURE_RPM").is_some() {
+        link_rpmio();
+    }
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// rpm's pkg-config file also has librpm, which isn't needed.
+fn link_rpmio() {
+    let out = std::process::Command::new("pkg-config")
+        .args(["--libs-only-L", "rpm"])
+        .output()
+        .expect("pkg-config not found");
+    assert!(out.status.success(), "pkg-config failed for rpm");
+    for flag in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        if let Some(dir) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+    }
+    println!("cargo:rustc-link-lib=dylib=rpmio");
 }

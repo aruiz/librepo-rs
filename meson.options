@@ -9,6 +9,8 @@ option('tests', type: 'feature', value: 'auto',
   description: 'Test the built library through its C API')
 option('docs', type: 'feature', value: 'auto',
   description: 'Build the API documentation with Doxygen')
+option('gpg_backend', type: 'combo', choices: ['gpg', 'rpm'], value: 'gpg',
+  description: 'Check OpenPGP signatures with the gpg program or with the library of rpm')
 option('pgo_stage', type: 'combo', choices: ['off', 'control', 'throughput', 'generate', 'use'],
   value: 'off', description: 'Internal to build-aux/run-pgo.py; leave off for ordinary builds')
 option('pgo_profile', type: 'string', value: '',

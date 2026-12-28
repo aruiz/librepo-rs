@@ -5,14 +5,20 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! GPG operations backed by the `gpg` binary.
+//! OpenPGP keys and signatures.
 //!
-//! Drives the system `gpg` executable with machine-readable output
-//! (`--with-colons`, `--status-fd`) for detached signature verification,
-//! key import and key listing/export.
+//! The work is done by one of two backends: the `gpg` program or, with the
+//! `rpm` feature, rpm's library.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+#[cfg(not(feature = "rpm"))]
+#[path = "gpg/command.rs"]
+mod backend;
+#[cfg(feature = "rpm")]
+#[path = "gpg/packets.rs"]
+mod packets;
+#[cfg(feature = "rpm")]
+#[path = "gpg/rpm.rs"]
+mod backend;
 
 use crate::rcodes::{LrError, LrResult, LrRc};
 
@@ -35,60 +41,9 @@ pub struct GpgKey {
     pub raw_key: Option<String>,
 }
 
-const GPG_BIN: &str = "gpg";
-
-fn base_args(home_dir: Option<&str>) -> Vec<String> {
-    let mut args: Vec<String> = vec!["--batch".into(), "--quiet".into(), "--no-tty".into()];
-    if let Some(dir) = home_dir {
-        args.push("--homedir".into());
-        args.push(dir.to_string());
-    }
-    args
-}
-
-fn run_gpg(args: &[String], stdin_data: Option<&[u8]>) -> LrResult<(bool, String, String)> {
-    let mut cmd = Command::new(GPG_BIN);
-    cmd.args(args)
-        .stdin(if stdin_data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| LrError::new(LrRc::GpgError, format!("Cannot run gpg: {}", e)))?;
-    if let Some(data) = stdin_data {
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(data)
-            .map_err(|e| LrError::new(LrRc::GpgError, format!("gpg write failed: {}", e)))?;
-        drop(child.stdin.take());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| LrError::new(LrRc::GpgError, format!("gpg wait failed: {}", e)))?;
-    let ok = out.status.success();
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    Ok((ok, stdout, stderr))
-}
-
 /// `lr_gpg_import_key_from_memory`.
 pub fn import_key_from_memory(key: &[u8], home_dir: Option<&str>) -> LrResult<()> {
-    let mut args = base_args(home_dir);
-    args.push("--import".into());
-    let (ok, _out, stderr) = run_gpg(&args, Some(key))?;
-    if !ok {
-        return Err(LrError::new(
-            LrRc::GpgError,
-            format!("Key import failed: {}", stderr.trim()),
-        ));
-    }
-    Ok(())
+    backend::import_key_from_memory(key, home_dir)
 }
 
 /// `lr_gpg_import_key`.
@@ -119,7 +74,7 @@ pub fn check_signature(
         .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open file {}: {}", signature_fn, e)))?;
     let data = std::fs::read(data_fn)
         .map_err(|e| LrError::new(LrRc::Io, format!("Cannot open file {}: {}", data_fn, e)))?;
-    check_signature_impl(&sig, &data, home_dir)
+    backend::check_signature(&sig, &data, home_dir)
 }
 
 /// `lr_gpg_check_signature_fd`.
@@ -130,7 +85,7 @@ pub fn check_signature_fd(
 ) -> LrResult<()> {
     let sig = read_all_fd(signature_fd)?;
     let data = read_all_fd(data_fd)?;
-    check_signature_impl(&sig, &data, home_dir)
+    backend::check_signature(&sig, &data, home_dir)
 }
 
 fn read_all_fd(mut fd: std::fs::File) -> LrResult<Vec<u8>> {
@@ -141,234 +96,12 @@ fn read_all_fd(mut fd: std::fs::File) -> LrResult<Vec<u8>> {
     Ok(data)
 }
 
-/// Detached-signature verification.
-///
-/// Uses `gpg --status-fd` to classify the failure exactly like the gpgme
-/// backend: missing key vs expired key/signature vs bad signature vs
-/// operational error.
-fn check_signature_impl(sig: &[u8], data: &[u8], home_dir: Option<&str>) -> LrResult<()> {
-    let dir = crate::util::gettmpdir()
-        .ok_or_else(|| LrError::new(LrRc::CannotCreateTmp, "Cannot create temp dir"))?;
-    let result = check_signature_in(&dir, sig, data, home_dir);
-    crate::util::remove_dir(dir.to_str().unwrap_or_default());
-    result
-}
-
-fn check_signature_in(
-    dir: &std::path::Path,
-    sig: &[u8],
-    data: &[u8],
-    home_dir: Option<&str>,
-) -> LrResult<()> {
-    let sig_path = dir.join("sig");
-    let data_path = dir.join("data");
-    std::fs::write(&sig_path, sig)
-        .map_err(|e| LrError::new(LrRc::Io, format!("write sig: {}", e)))?;
-    std::fs::write(&data_path, data)
-        .map_err(|e| LrError::new(LrRc::Io, format!("write data: {}", e)))?;
-
-    let mut args = base_args(home_dir);
-    args.push("--status-fd".into());
-    args.push("1".into());
-    args.push("--verify".into());
-    args.push(sig_path.to_string_lossy().into_owned());
-    args.push(data_path.to_string_lossy().into_owned());
-    let (_ok, status, _stderr) = run_gpg(&args, None)?;
-
-    let mut saw_signature_status = false;
-    let mut goodsig = false;
-    let mut no_pubkey = false;
-    let mut key_expired = false;
-    let mut sig_expired = false;
-
-    for line in status.lines() {
-        let payload = match line.strip_prefix("[GNUPG:] ") {
-            Some(p) => p,
-            None => continue,
-        };
-        let mut parts = payload.split_whitespace();
-        match parts.next().unwrap_or("") {
-            // One good signature is enough, whatever the others are.
-            // VALIDSIG doesn't count: gpg also prints it after EXPSIG,
-            // EXPKEYSIG and REVKEYSIG.
-            "GOODSIG" => {
-                saw_signature_status = true;
-                goodsig = true;
-            }
-            "ERRSIG" => {
-                saw_signature_status = true;
-                // reason field 8: 9 = no public key
-                let reason = parts.clone().skip(6).next();
-                if reason == Some("9") {
-                    no_pubkey = true;
-                }
-            }
-            "NO_PUBKEY" => {
-                no_pubkey = true;
-            }
-            "KEYEXPIRED" => {
-                key_expired = true;
-            }
-            "SIGEXPIRED" | "EXPSIG" => {
-                saw_signature_status = true;
-                sig_expired = true;
-            }
-            "BADSIG" | "EXPKEYSIG" | "REVKEYSIG" => {
-                saw_signature_status = true;
-            }
-            _ => {}
-        }
-    }
-
-    if goodsig {
-        return Ok(());
-    }
-    if !saw_signature_status {
-        return Err(LrError::new(
-            LrRc::BadGpg,
-            "Signature verify error - no signatures",
-        ));
-    }
-    if no_pubkey {
-        return Err(LrError::new(LrRc::BadGpg, "Signing key not found"));
-    }
-    if key_expired {
-        return Err(LrError::new(LrRc::BadGpg, "Bad PGP signature: key has expired"));
-    }
-    if sig_expired {
-        return Err(LrError::new(
-            LrRc::BadGpg,
-            "Bad PGP signature: signature has expired",
-        ));
-    }
-    Err(LrError::new(LrRc::BadGpg, "Bad PGP signature"))
-}
-
 /// `lr_gpg_list_keys`.
 ///
 /// Returns keys with their subkeys (first subkey = primary key) and,
 /// with `export_keys = true`, the ASCII-armored export of each key.
 pub fn list_keys(export_keys: bool, home_dir: Option<&str>) -> LrResult<Vec<GpgKey>> {
-    let mut args = base_args(home_dir);
-    args.push("--with-colons".into());
-    args.push("--list-keys".into());
-    let (ok, out, stderr) = run_gpg(&args, None)?;
-
-    if !ok {
-        let err_str = stderr.trim();
-        if err_str.contains("No public key") || err_str.contains("no public key") {
-            // Empty keyring is not an error
-            return Ok(Vec::new());
-        }
-        return Err(LrError::new(LrRc::GpgError, format!("Key listing failed: {}", err_str)));
-    }
-
-    // Parse colon records: pub/sub + fpr + uid lines
-    #[derive(Default)]
-    struct RawSub {
-        keyid: String,
-        fingerprint: String,
-        timestamp: i64,
-        capabilities: String,
-    }
-    let mut keys: Vec<(Vec<String>, Vec<RawSub>)> = Vec::new();
-    let mut cur_uids: Vec<String> = Vec::new();
-    let mut cur_subs: Vec<RawSub> = Vec::new();
-    let mut in_pub = false;
-
-    for line in out.lines() {
-        let fields: Vec<&str> = line.split(':').collect();
-        match fields.first().copied().unwrap_or("") {
-            "pub" => {
-                if in_pub {
-                    keys.push((std::mem::take(&mut cur_uids), std::mem::take(&mut cur_subs)));
-                }
-                in_pub = true;
-                cur_subs.push(RawSub {
-                    keyid: fields.get(4).unwrap_or(&"").to_string(),
-                    fingerprint: String::new(),
-                    timestamp: fields
-                        .get(5)
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0),
-                    capabilities: fields.get(11).unwrap_or(&"").to_string(),
-                });
-            }
-            "sub" => {
-                cur_subs.push(RawSub {
-                    keyid: fields.get(4).unwrap_or(&"").to_string(),
-                    fingerprint: String::new(),
-                    timestamp: fields
-                        .get(5)
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0),
-                    capabilities: fields.get(11).unwrap_or(&"").to_string(),
-                });
-            }
-            "fpr" => {
-                if let Some(sub) = cur_subs.last_mut() {
-                    sub.fingerprint = fields.get(9).unwrap_or(&"").to_string();
-                }
-            }
-            "uid" => {
-                let uid = fields.get(9).unwrap_or(&"").to_string();
-                if !uid.is_empty() {
-                    cur_uids.push(uid);
-                }
-            }
-            _ => {}
-        }
-    }
-    if in_pub {
-        keys.push((cur_uids, cur_subs));
-    }
-
-    let mut result = Vec::new();
-    for (uids, subs) in keys {
-        let subkeys: Vec<GpgSubkey> = subs
-            .into_iter()
-            .map(|s| GpgSubkey {
-                id: s.keyid,
-                fingerprint: s.fingerprint,
-                timestamp: s.timestamp,
-                can_sign: s.capabilities.contains('s'),
-            })
-            .collect();
-        let raw_key = if export_keys {
-            match subkeys.first() {
-                Some(primary) if !primary.fingerprint.is_empty() => {
-                    export_key(&primary.fingerprint, home_dir)?
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        result.push(GpgKey {
-            userids: uids,
-            subkeys,
-            raw_key,
-        });
-    }
-    Ok(result)
-}
-
-fn export_key(fingerprint: &str, home_dir: Option<&str>) -> LrResult<Option<String>> {
-    let mut args = base_args(home_dir);
-    args.push("--armor".into());
-    args.push("--export".into());
-    args.push(fingerprint.to_string());
-    let (ok, out, stderr) = run_gpg(&args, None)?;
-    if !ok {
-        return Err(LrError::new(
-            LrRc::GpgError,
-            format!("Key export failed: {}", stderr.trim()),
-        ));
-    }
-    if out.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(out))
+    backend::list_keys(export_keys, home_dir)
 }
 
 #[cfg(test)]
@@ -468,32 +201,56 @@ mod tests {
         crate::util::remove_dir(&other_home);
     }
 
-    /// Run gpg as if it were 2020 or, with `None`, now.
-    fn gpg(home: &str, year: Option<&str>, args: &[&str]) {
+    /// Run gpg as if a year or month had just begun or, with `None`, now.
+    fn gpg(home: &str, date: Option<&str>, args: &[&str]) {
         let mut gpg = std::process::Command::new("gpg");
         gpg.args(["--homedir", home, "--batch", "--quiet", "--yes", "--passphrase", ""]);
         gpg.args(["--pinentry-mode", "loopback"]);
-        if let Some(year) = year {
-            gpg.args(["--faked-system-time", &format!("{year}0101T000000")]);
+        if let Some(date) = date {
+            let (year, month) = date.split_once('-').unwrap_or((date, "01"));
+            gpg.args(["--faked-system-time", &format!("{year}{month}01T000000")]);
         }
         let out = gpg.args(args).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    /// Fingerprints of a key and its subkeys.
+    fn list(home: &str, name: &str) -> Vec<String> {
+        let out = std::process::Command::new("gpg")
+            .args(["--homedir", home, "--batch", "--with-colons", "--list-keys", name])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        let fingerprints = out.lines().filter(|line| line.starts_with("fpr:"));
+        fingerprints.map(|line| line.split(':').nth(9).unwrap().to_string()).collect()
+    }
+
     /// gpg reports these with VALIDSIG as well, and exits with 0 for some.
     #[test]
     fn expired_and_revoked_signatures_are_bad() {
-        let home = tmp_home();
-        let path = |name: &str| format!("{home}/{name}");
+        // The keys are made in one place and used in another
+        let maker = tmp_home();
+        let path = |name: &str| format!("{maker}/{name}");
         std::fs::write(path("data"), "data").unwrap();
         for (name, expire) in [("expired", "1y"), ("revoked", "never"), ("good", "never")] {
-            gpg(&home, Some("2020"), &["--quick-gen-key", name, "ed25519", "sign", expire]);
+            gpg(&maker, Some("2020"), &["--quick-gen-key", name, "ed25519", "sign", expire]);
             let sig = path(name);
-            gpg(&home, Some("2020"), &["-u", name, "-o", &sig, "--detach-sign", &path("data")]);
+            gpg(&maker, Some("2020"), &["-u", name, "-o", &sig, "--detach-sign", &path("data")]);
         }
         let sig = path("expired-signature");
         let args = ["--default-sig-expire", "1y", "-u", "good", "-o", &sig, "--detach-sign"];
-        gpg(&home, Some("2020"), &[&args[..], &[&path("data")]].concat());
+        gpg(&maker, Some("2020"), &[&args[..], &[&path("data")]].concat());
+
+        for (name, expire) in [("expired-subkey", "1y"), ("revoked-subkey", "never")] {
+            gpg(&maker, Some("2020"), &["--quick-gen-key", name, "ed25519", "cert", "never"]);
+            let key = list(&maker, name).remove(0);
+            gpg(&maker, Some("2020"), &["--quick-add-key", &key, "ed25519", "sign", expire]);
+            let sig = path(name);
+            gpg(&maker, Some("2020"), &["-u", name, "-o", &sig, "--detach-sign", &path("data")]);
+        }
+        let key = list(&maker, "revoked-subkey").remove(0);
+        std::fs::write(path("commands"), "key 1\nrevkey\ny\n0\n\ny\nsave\n").unwrap();
+        gpg(&maker, None, &["--command-file", &path("commands"), "--no-batch", "--no-tty", "--edit-key", &key]);
 
         let revocations = std::fs::read_dir(path("openpgp-revocs.d")).unwrap();
         for file in revocations.map(|f| f.unwrap().path()) {
@@ -501,9 +258,13 @@ mod tests {
             if text.contains("revoked") {
                 let import = path("revocation");
                 std::fs::write(&import, text.replace(":-----BEGIN", "-----BEGIN")).unwrap();
-                gpg(&home, None, &["--import", &import]);
+                gpg(&maker, None, &["--import", &import]);
             }
         }
+
+        let home = tmp_home();
+        gpg(&maker, None, &["-o", &path("keys"), "--export"]);
+        import_key(&path("keys"), Some(&home)).unwrap();
 
         let check = |name: &str| check_signature(&path(name), &path("data"), Some(&home));
         check("good").unwrap();
@@ -511,6 +272,8 @@ mod tests {
             ("expired", "key has expired"),
             ("expired-signature", "signature has expired"),
             ("revoked", "Bad PGP signature"),
+            ("expired-subkey", "key has expired"),
+            ("revoked-subkey", "Bad PGP signature"),
         ] {
             let err = check(name).expect_err(name);
             assert_eq!(err.code, LrRc::BadGpg, "{name}");
@@ -526,6 +289,62 @@ mod tests {
                 check("both").unwrap_or_else(|e| panic!("{name} and good: {}", e.msg));
             }
         }
+        crate::util::remove_dir(&maker);
+        crate::util::remove_dir(&home);
+    }
+
+    /// The owner can renew a key, and nobody else can.
+    #[test]
+    fn renewed_keys_are_good() {
+        let maker = tmp_home();
+        let path = |name: &str| format!("{maker}/{name}");
+        std::fs::write(path("data"), "data").unwrap();
+        for name in ["renewed", "certified", "other"] {
+            let expire = if name == "other" { "never" } else { "1y" };
+            gpg(&maker, Some("2020"), &["--quick-gen-key", name, "ed25519", "default", expire]);
+            let sig = path(name);
+            gpg(&maker, Some("2020"), &["-u", name, "-o", &sig, "--detach-sign", &path("data")]);
+        }
+        let certified = list(&maker, "certified").remove(0);
+        // Within its first year, but later than its own signatures
+        gpg(&maker, Some("2020-06"), &["-u", "other", "--quick-sign-key", &certified]);
+        gpg(&maker, None, &["--quick-set-expire", &list(&maker, "renewed")[0], "never"]);
+        gpg(&maker, None, &["-o", &path("keys"), "--export"]);
+
+        let home = tmp_home();
+        import_key(&path("keys"), Some(&home)).unwrap();
+        let check = |name: &str| check_signature(&path(name), &path("data"), Some(&home));
+        check("other").unwrap();
+        check("renewed").unwrap();
+        let err = check("certified").unwrap_err();
+        assert!(err.msg.contains("key has expired"), "{}", err.msg);
+        crate::util::remove_dir(&maker);
+        crate::util::remove_dir(&home);
+    }
+
+    #[test]
+    fn a_key_that_only_certifies_cannot_sign() {
+        let maker = tmp_home();
+        let keys = format!("{maker}/keys");
+        for (name, algorithm, usage) in [
+            ("certifies", "rsa2048", "cert"),
+            ("signs", "rsa2048", "sign"),
+            ("both", "ed25519", "cert,sign"),
+        ] {
+            gpg(&maker, None, &["--quick-gen-key", name, algorithm, usage, "never"]);
+        }
+        gpg(&maker, None, &["--armor", "-o", &keys, "--export"]);
+        let home = tmp_home();
+        import_key(&keys, Some(&home)).unwrap();
+        let mut found: Vec<_> = list_keys(false, Some(&home))
+            .unwrap()
+            .into_iter()
+            .map(|key| (key.userids[0].clone(), key.subkeys[0].can_sign))
+            .collect();
+        found.sort();
+        let expected = [("both", true), ("certifies", false), ("signs", true)];
+        assert_eq!(found, expected.map(|(name, signs)| (name.to_string(), signs)));
+        crate::util::remove_dir(&maker);
         crate::util::remove_dir(&home);
     }
 

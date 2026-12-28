@@ -12,6 +12,10 @@ edition.workspace = true
 license.workspace = true
 description = "Pure-Rust core of librepo-rs: repo metadata/package download engine on top of libcurl"
 
+[features]
+# Check OpenPGP signatures with rpm's library instead of the gpg program.
+rpm = []
+
 [dependencies]
 libc = { workspace = true }
 quick-xml = { workspace = true }

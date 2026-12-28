@@ -19,6 +19,17 @@ glib_dep = dependency('glib-2.0')
 gio_dep = dependency('gio-2.0')
 dependency('libcurl')
 
+gpg_backend = get_option('gpg_backend')
+backend_args = []
+if gpg_backend == 'rpm'
+  rpm_dep = dependency('rpm')
+  # The newest one we call
+  if not cc.has_function('pgpPubkeyMerge', dependencies: rpm_dep)
+    error('gpg_backend=rpm needs a newer rpm, with pgpPubkeyMerge()')
+  endif
+  backend_args = ['--features', 'rpm']
+endif
+
 # ---------------------------------------------------------------------------
 # The distributable shared library
 #
@@ -35,10 +46,10 @@ pkgcfg = find_program('pkg-config')
 objcopy = find_program('objcopy')
 strip = find_program('strip')
 
-# The library runs gpg, so only the tests need it here.
+# The library runs gpg, unless it uses rpm; only the tests need it here.
 gpg = find_program('gpg', required: get_option('tests').enabled())
 run_tests = get_option('tests').allowed() and gpg.found()
-if not gpg.found()
+if gpg_backend == 'gpg' and not gpg.found()
   warning('gpg not found: the library needs it at runtime to check signatures and import keys')
 endif
 
@@ -75,6 +86,7 @@ librepo = custom_target(
     '--so', '@OUTPUT0@',
     '--debug', '@OUTPUT1@',
     '--header', '@OUTPUT2@',
+    '--gpg-backend', gpg_backend,
     pgo_args,
   ],
   console: true,
@@ -150,6 +162,7 @@ if run_tests
       'test', '-p', 'librepo-ffi', '--test', 'abi',
       '--manifest-path', meson.project_source_root() / 'Cargo.toml',
       '--target-dir', meson.current_build_dir() / 'cargo-target',
+      backend_args,
     ],
     env: {'LIBREPO_SO': librepo[0].full_path()},
     depends: librepo,
@@ -188,6 +201,7 @@ if doxygen.found()
 endif
 
 summary({
+  'OpenPGP backend': gpg_backend,
   'ABI tests': run_tests,
   'API docs (doxygen)': doxygen.found(),
   'install prefix': get_option('prefix'),
