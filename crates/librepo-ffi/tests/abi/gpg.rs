@@ -98,6 +98,13 @@ impl Home {
         })
     }
 
+    /// A new home, where the library imported the keys of this one.
+    fn imported(&self) -> Home {
+        let (home, key) = (Home::new(), self.export());
+        home.import(&key, key.len()).unwrap();
+        home
+    }
+
     fn check(&self, data: &Path, signature: &Path) -> Result<(), Error> {
         let [data, signature, home] = [data, signature, self.path()].map(c_path);
         attempt(|err| unsafe {
@@ -109,6 +116,24 @@ impl Home {
         let home = c_path(self.path());
         let keys = attempt_ptr(|err| unsafe { lr_gpg_list_keys(export.into(), home.as_ptr(), err) });
         GpgKeys(keys.unwrap())
+    }
+
+    /// The fingerprints of the primary keys and subkeys, by the library.
+    fn listed_fingerprints(&self) -> Vec<String> {
+        let keys = self.list_keys(false);
+        let mut fingerprints = Vec::new();
+        unsafe {
+            let mut key = keys.0.cast_const();
+            while !key.is_null() {
+                let mut subkey = lr_gpg_key_get_subkeys(key);
+                while !subkey.is_null() {
+                    fingerprints.push(text(lr_gpg_subkey_get_fingerprint(subkey)).unwrap());
+                    subkey = lr_gpg_subkey_get_next(subkey);
+                }
+                key = lr_gpg_key_get_next(key);
+            }
+        }
+        fingerprints
     }
 }
 
@@ -151,7 +176,7 @@ fn import() {
                 _ => home.import(&key, key.len()),
             };
             result.unwrap_or_else(|e| panic!("{format} key from {way}: {e:?}"));
-            assert_eq!(home.fingerprints(), expected, "{format} key from {way}");
+            assert_eq!(home.listed_fingerprints(), expected, "{format} key from {way}");
         }
     }
 }
@@ -176,11 +201,11 @@ fn import_reads_only_the_given_length() {
 
     let home = Home::new();
     home.import(&memory, length).unwrap();
-    assert_eq!(home.fingerprints(), first.fingerprints());
+    assert_eq!(home.listed_fingerprints(), first.fingerprints());
 
     // The whole of it has two keys.
     home.import(&memory, memory.len()).unwrap();
-    assert_eq!(home.fingerprints().len(), 2);
+    assert_eq!(home.listed_fingerprints().len(), 2);
 }
 
 #[test]
@@ -238,8 +263,9 @@ fn list_keys() {
     let can_sign: Vec<_> = expected.iter().map(|key| key.3).collect();
     assert_eq!(can_sign, [false, true, false], "what the test needs");
 
+    let library_home = home.imported();
     for export in [true, false] {
-        let keys = home.list_keys(export);
+        let keys = library_home.list_keys(export);
         unsafe {
             assert!(!keys.0.is_null());
             assert_eq!(strings(lr_gpg_key_get_userids(keys.0)).unwrap(), users);
@@ -256,7 +282,14 @@ fn list_keys() {
             }
             assert_eq!(subkeys, expected);
             let raw = text(lr_gpg_key_get_raw_key(keys.0));
-            assert_eq!(raw, export.then(|| home.export_armored()));
+            assert_eq!(raw.is_some(), export);
+            if let Some(raw) = raw {
+                // The same key, whatever the headers of the armor say.
+                let (file, again) = (home.path().join("raw"), Home::new());
+                std::fs::write(&file, raw).unwrap();
+                again.gpg(&["--import", file.to_str().unwrap()]);
+                assert_eq!(again.export(), home.export());
+            }
             assert!(lr_gpg_key_get_next(keys.0).is_null());
         }
     }
@@ -268,18 +301,14 @@ fn list_several_keys() {
     for user in ["Two <two@tests.test>", "Three <three@tests.test>"] {
         home.gpg(&["--quick-gen-key", user, "ed25519", "sign", "never"]);
     }
-    let keys = home.list_keys(false);
-    let mut fingerprints = Vec::new();
-    unsafe {
-        let mut key = keys.0.cast_const();
-        while !key.is_null() {
-            let primary = lr_gpg_key_get_subkeys(key);
-            fingerprints.push(text(lr_gpg_subkey_get_fingerprint(primary)).unwrap());
-            assert!(lr_gpg_subkey_get_next(primary).is_null());
-            key = lr_gpg_key_get_next(key);
-        }
-    }
-    assert_eq!(fingerprints, home.fingerprints());
+    // In no particular order.
+    let sorted = |mut list: Vec<String>| {
+        list.sort();
+        list
+    };
+    let expected = sorted(home.fingerprints());
+    assert_eq!(expected.len(), 3);
+    assert_eq!(sorted(home.imported().listed_fingerprints()), expected);
 }
 
 #[test]
@@ -288,5 +317,5 @@ fn expired_signature() {
     let past = ["--faked-system-time", "20200101T000000!", "--ignore-time-conflict", "--ignore-valid-from"];
     let args = [&past[..], &["--default-sig-expire", "1m"]].concat();
     let (data, signature) = home.sign("data", "content", &args);
-    assert_error(home.check(&data, &signature), DOMAIN, LRE_BADGPG, "expired signature");
+    assert_error(home.imported().check(&data, &signature), DOMAIN, LRE_BADGPG, "expired signature");
 }
