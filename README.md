@@ -65,9 +65,10 @@ then reads the whole file back to check it again.
 
 ## License
 
-MPL 2.0, see `COPYING`. That includes the C headers, which are generated
+MPL 2.0 or LGPL 2.1 or later, whichever suits you. See `LICENSE.mpl2`
+and `LICENSE.lgpl2.1`. That includes the C headers, which are generated
 from the Rust code.
 
 Parts of this were ported from librepo, by Tomas Mlcoch, Jonathan Dieter
-and others. `librepo-zchunk` follows libzck, by Jonathan Dieter; its
-license is in `crates/librepo-zchunk/LICENSE.libzck`.
+and others. `librepo-zchunk` was inspired by libzck, by Jonathan Dieter,
+see `crates/librepo-zchunk/ATTRIBUTIONS`.

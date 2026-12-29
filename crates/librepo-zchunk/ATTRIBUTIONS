@@ -1,3 +1,12 @@
+librepo-zchunk was inspired by libzck, the zchunk library by Jonathan
+Dieter: https://github.com/zchunk/zchunk
+
+librepo-zchunk itself is under the MPL 2.0 or the LGPL 2.1 or later, see
+LICENSE.mpl2 and LICENSE.lgpl2.1. The copyright notice and license of libzck
+are below.
+
+------------------------------------------------------------------------
+
 BSD 2-Clause License
 
 Copyright (c) 2018-2021 Jonathan Dieter
